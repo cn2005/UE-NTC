@@ -79,13 +79,14 @@ int64 UNTCTextureSet::GetPayloadSize() const
 	return NtcPayload.GetBulkDataSize();
 }
 
-void UNTCTextureSet::SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature)
+void UNTCTextureSet::SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature, const float InActualBitsPerPixel)
 {
 	InvalidateDecoded();
 	if (Bytes.Num() == 0)
 	{
 		NtcPayload.RemoveBulkData();
 		SourceSignature.Reset();
+		ActualBitsPerPixel = 0.f;
 		return;
 	}
 	NtcPayload.Lock(LOCK_READ_WRITE);
@@ -93,6 +94,7 @@ void UNTCTextureSet::SetCompressedPayload(const TArray<uint8>& Bytes, const FStr
 	FMemory::Memcpy(Dest, Bytes.GetData(), Bytes.Num());
 	NtcPayload.Unlock();
 	SourceSignature = NewSignature;
+	ActualBitsPerPixel = InActualBitsPerPixel;
 }
 
 void UNTCTextureSet::InvalidateDecoded()
@@ -182,6 +184,7 @@ void UNTCTextureSet::PostEditChangeProperty(FPropertyChangedEvent& PropertyChang
 	Super::PostEditChangeProperty(PropertyChangedEvent);
 	const FName PropertyName = PropertyChangedEvent.GetPropertyName();
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(UNTCTextureSet, SourceSignature)
+		|| PropertyName == GET_MEMBER_NAME_CHECKED(UNTCTextureSet, ActualBitsPerPixel)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UNTCTextureSet, TrainingStep)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UNTCTextureSet, TrainingStepTotal)
 		|| PropertyName == GET_MEMBER_NAME_CHECKED(UNTCTextureSet, TrainingLoss))

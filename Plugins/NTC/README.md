@@ -39,7 +39,7 @@ Plugins/NTC/
 
 ## SDK
 
-没放 SDK 时 `NTC_WITH_LIBNTC=0`，插件能加载，解码和训练返回「SDK 不在」。放齐下面三样后重编，才会链上库：
+没放 SDK 时 `NTC_WITH_LIBNTC=0`，插件能加载，解码和训练返回「SDK 不在」。LibNTC 的版本还没钉：二进制不在树里，不能把 Godot 侧的 0.10.0 写成 UE 已经锁死的 tag。放齐下面三样后重编，才会链上库：
 
 ```text
 Plugins/NTC/ThirdParty/LibNTC/

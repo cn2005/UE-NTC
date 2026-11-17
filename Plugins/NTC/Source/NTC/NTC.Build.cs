@@ -44,8 +44,9 @@ public class NTC : ModuleRules
 
 		// LoadLibrary 从模块目录找 DLL，所以要拷到编辑器/游戏的 Binaries 旁边，而不是引擎 exe 目录。
 		RuntimeDependencies.Add(Path.Combine("$(BinaryOutputDir)", "libntc.dll"), Dll);
+		// 训练只在编辑器里跑。游戏目标不把 CUDA 运行库打进包。
 		string CudaRuntime = Path.Combine(ThirdParty, "bin", "Win64", "cudart64_12.dll");
-		if (File.Exists(CudaRuntime))
+		if (Target.bBuildEditor && File.Exists(CudaRuntime))
 		{
 			RuntimeDependencies.Add(Path.Combine("$(BinaryOutputDir)", "cudart64_12.dll"), CudaRuntime);
 		}

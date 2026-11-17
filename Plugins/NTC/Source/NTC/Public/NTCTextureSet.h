@@ -44,6 +44,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "NTC", meta = (ClampMin = "0.5", ClampMax = "20"))
 	float BitsPerPixel = 5.f;
 
+	/** PickLatentShape 对齐之后的实际码率。请求值仍是上面的 BitsPerPixel。 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC")
+	float ActualBitsPerPixel = 0.f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "NTC", meta = (ClampMin = "1000", ClampMax = "200000"))
 	int32 TrainingSteps = 20000;
 
@@ -86,7 +90,7 @@ public:
 	void InvalidateDecoded();
 
 	int64 GetPayloadSize() const;
-	void SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature);
+	void SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature, float ActualBitsPerPixel);
 
 	UPROPERTY(Transient, DuplicateTransient)
 	TArray<TObjectPtr<UTexture2D>> DecodedTextures;

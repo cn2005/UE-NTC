@@ -35,4 +35,4 @@ struct NtcCompressRequest
 };
 
 bool ntc_cuda_available(std::string& out_error);
-bool ntc_compress_texture_set(const NtcCompressRequest& request, const std::atomic<bool>* cancel, NtcCompressProgress* progress, std::string& out_error);
+bool ntc_compress_texture_set(const NtcCompressRequest& request, const std::atomic<bool>* cancel, NtcCompressProgress* progress, float* out_actual_bpp, std::string& out_error);

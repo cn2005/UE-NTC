@@ -45,6 +45,14 @@ FName ResolveParameterName(const UNTCMaterialBinding& Binding, const UNTCTexture
 
 bool UNTCMaterialBinding::EnsureDecoded()
 {
+	if (Mode != ENTCInferenceMode::OnLoad)
+	{
+		if (Mode == ENTCInferenceMode::OnSample || Mode == ENTCInferenceMode::Mixed)
+		{
+			UE_LOG(LogNTC, Error, TEXT("Mode=%s Asset=%s API=DX12 Phase=Decode refused: v1 only decodes OnLoad"), ModeLabel(Mode), *GetName());
+		}
+		return false;
+	}
 	return TextureSet && TextureSet->EnsureDecoded();
 }
 

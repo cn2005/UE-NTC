@@ -64,7 +64,7 @@ bool ntc_cuda_available(std::string& OutError)
 	return false;
 }
 
-bool ntc_compress_texture_set(const NtcCompressRequest& Request, const std::atomic<bool>* Cancel, NtcCompressProgress* Progress, std::string& OutError)
+bool ntc_compress_texture_set(const NtcCompressRequest& Request, const std::atomic<bool>* Cancel, NtcCompressProgress* Progress, float* OutActualBpp, std::string& OutError)
 {
 	if (Request.textures.empty())
 	{
@@ -174,6 +174,10 @@ bool ntc_compress_texture_set(const NtcCompressRequest& Request, const std::atom
 	float ActualBpp = 0.f;
 	ntc::LatentShape Shape;
 	Status = ntc::PickLatentShape(Request.bits_per_pixel, ActualBpp, Shape);
+	if (OutActualBpp)
+	{
+		*OutActualBpp = ActualBpp;
+	}
 	if (Status != ntc::Status::Ok)
 	{
 		OutError = std::string("PickLatentShape failed: ") + ntc::StatusToString(Status) + " " + ntc::GetLastErrorMessage();
@@ -346,8 +350,12 @@ bool ntc_cuda_available(std::string& OutError)
 	return false;
 }
 
-bool ntc_compress_texture_set(const NtcCompressRequest&, const std::atomic<bool>*, NtcCompressProgress*, std::string& OutError)
+bool ntc_compress_texture_set(const NtcCompressRequest&, const std::atomic<bool>*, NtcCompressProgress*, float* OutActualBpp, std::string& OutError)
 {
+	if (OutActualBpp)
+	{
+		*OutActualBpp = 0.f;
+	}
 	OutError = "LibNTC SDK is not in Plugins/NTC/ThirdParty/LibNTC.";
 	return false;
 }

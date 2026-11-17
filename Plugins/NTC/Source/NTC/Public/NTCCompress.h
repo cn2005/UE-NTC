@@ -40,6 +40,7 @@ NTC_API bool NTCCompressTextureSet(
 	TFunction<void(const FNTCCompressProgress&)> OnProgress,
 	const TAtomic<bool>* Cancel,
 	TArray<uint8>& OutFileBytes,
+	float& OutActualBitsPerPixel,
 	FString& OutError);
 
 /** 已加载的 libntc 版本。库不在时是 "missing"，签名会因此和装了 SDK 的机器不同。 */

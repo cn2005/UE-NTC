@@ -9,8 +9,9 @@ enum class ENTCInferenceMode : uint8
 {
 	None UMETA(DisplayName = "None"),
 	OnLoad UMETA(DisplayName = "On Load"),
-	OnSample UMETA(DisplayName = "On Sample"),
-	Mixed UMETA(DisplayName = "Mixed"),
+	/** v1 不执行。藏起来，避免细节面板里选了又被拒绝。数值留着，以后不用改序列化。 */
+	OnSample UMETA(Hidden, DisplayName = "On Sample"),
+	Mixed UMETA(Hidden, DisplayName = "Mixed"),
 };
 
 /**

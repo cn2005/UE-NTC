@@ -8,7 +8,9 @@
 #include "Async/Async.h"
 #include "Containers/Ticker.h"
 #include "Engine/Texture2D.h"
+#include "HAL/CriticalSection.h"
 #include "ImageCore.h"
+#include "Misc/ScopeLock.h"
 
 namespace
 {
@@ -16,6 +18,17 @@ namespace
 FTSTicker::FDelegateHandle GTicker;
 TMap<TWeakObjectPtr<UNTCTextureSet>, double> GPending;
 TMap<TWeakObjectPtr<UNTCTextureSet>, TSharedPtr<TAtomic<bool>>> GCancelFlags;
+
+struct FLiveProgress
+{
+	FCriticalSection Lock;
+	int32 Step = 0;
+	int32 Total = 0;
+	float Loss = 0.f;
+};
+
+TMap<TWeakObjectPtr<UNTCTextureSet>, TSharedPtr<FLiveProgress>> GProgress;
+double GLastProgressPublish = 0.0;
 
 int32 AlignDim(const int32 Value)
 {
@@ -349,34 +362,40 @@ void StartCompress(UNTCTextureSet* TextureSet)
 	TSharedPtr<TAtomic<bool>> Cancel = MakeShared<TAtomic<bool>>();
 	Cancel->Store(false);
 	GCancelFlags.Add(TextureSet, Cancel);
+	TSharedPtr<FLiveProgress> Progress = MakeShared<FLiveProgress>();
+	GProgress.Add(TextureSet, Progress);
 
 	TWeakObjectPtr<UNTCTextureSet> WeakSet = TextureSet;
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress started %dx%d steps=%d"), *TextureSet->GetName(), Request.Width, Request.Height, Request.TrainingSteps);
 
-	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSet, Request = MoveTemp(Request), Cancel, Signature]() mutable
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSet, Request = MoveTemp(Request), Cancel, Progress, Signature]() mutable
 	{
 		TArray<uint8> Bytes;
 		FString CompressError;
+		float ActualBpp = 0.f;
 		const bool bOk = NTCCompressTextureSet(
 			Request,
-			[WeakSet](const FNTCCompressProgress& Progress)
+			[Progress](const FNTCCompressProgress& Reported)
 			{
-				AsyncTask(ENamedThreads::GameThread, [WeakSet, Progress]()
-				{
-					if (UNTCTextureSet* Set = WeakSet.Get())
-					{
-						Set->TrainingStep = Progress.Step;
-						Set->TrainingStepTotal = Progress.Total;
-						Set->TrainingLoss = Progress.Loss;
-					}
-				});
+				FScopeLock Lock(&Progress->Lock);
+				Progress->Step = Reported.Step;
+				Progress->Total = Reported.Total;
+				Progress->Loss = Reported.Loss;
 			},
 			Cancel.Get(),
 			Bytes,
+			ActualBpp,
 			CompressError);
 
-		AsyncTask(ENamedThreads::GameThread, [WeakSet, Cancel, bOk, Bytes = MoveTemp(Bytes), CompressError, Signature]() mutable
+		AsyncTask(ENamedThreads::GameThread, [WeakSet, Cancel, Progress, bOk, Bytes = MoveTemp(Bytes), CompressError, Signature, ActualBpp]() mutable
 		{
+			if (const TSharedPtr<FLiveProgress>* Current = GProgress.Find(WeakSet))
+			{
+				if (*Current == Progress)
+				{
+					GProgress.Remove(WeakSet);
+				}
+			}
 			UNTCTextureSet* Set = WeakSet.Get();
 			if (!Set || Cancel->Load())
 			{
@@ -391,9 +410,9 @@ void StartCompress(UNTCTextureSet* TextureSet)
 				UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *Set->GetName(), *CompressError);
 				return;
 			}
-			Set->SetCompressedPayload(Bytes, Signature);
+			Set->SetCompressedPayload(Bytes, Signature, ActualBpp);
 			Set->MarkPackageDirty();
-			UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes"), *Set->GetName(), Bytes.Num());
+			UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"), *Set->GetName(), Bytes.Num(), ActualBpp);
 		});
 	});
 }
@@ -415,6 +434,23 @@ bool TickPending(float)
 		if (UNTCTextureSet* TextureSet = Key.Get())
 		{
 			StartCompress(TextureSet);
+		}
+	}
+
+	if (Now - GLastProgressPublish >= 0.25)
+	{
+		GLastProgressPublish = Now;
+		for (const TPair<TWeakObjectPtr<UNTCTextureSet>, TSharedPtr<FLiveProgress>>& Pair : GProgress)
+		{
+			UNTCTextureSet* TextureSet = Pair.Key.Get();
+			if (!TextureSet || !Pair.Value)
+			{
+				continue;
+			}
+			FScopeLock Lock(&Pair.Value->Lock);
+			TextureSet->TrainingStep = Pair.Value->Step;
+			TextureSet->TrainingStepTotal = Pair.Value->Total;
+			TextureSet->TrainingLoss = Pair.Value->Loss;
 		}
 	}
 	return true;
@@ -440,6 +476,7 @@ void NTCEditor_Compress(UNTCTextureSet* TextureSet, const bool bDebounced)
 void NTCEditor_Cancel(UNTCTextureSet* TextureSet)
 {
 	GPending.Remove(TextureSet);
+	GProgress.Remove(TextureSet);
 	if (const TSharedPtr<TAtomic<bool>>* Cancel = GCancelFlags.Find(TextureSet))
 	{
 		(*Cancel)->Store(true);
@@ -462,4 +499,5 @@ void NTCEditor_StopTicker()
 		GTicker.Reset();
 	}
 	GPending.Reset();
+	GProgress.Reset();
 }

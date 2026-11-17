@@ -12,9 +12,11 @@ bool NTCCompressTextureSet(
 	TFunction<void(const FNTCCompressProgress&)> OnProgress,
 	const TAtomic<bool>* Cancel,
 	TArray<uint8>& OutFileBytes,
+	float& OutActualBitsPerPixel,
 	FString& OutError)
 {
 	OutFileBytes.Reset();
+	OutActualBitsPerPixel = 0.f;
 	if (!ntc_is_library_loaded())
 	{
 		OutError = TEXT("LibNTC SDK is not in Plugins/NTC/ThirdParty/LibNTC.");
@@ -66,7 +68,8 @@ bool NTCCompressTextureSet(
 
 	NtcCompressProgress CoreProgress;
 	std::string CoreError;
-	const bool bOk = ntc_compress_texture_set(CoreRequest, &CancelFlag, &CoreProgress, CoreError);
+	float ActualBpp = 0.f;
+	const bool bOk = ntc_compress_texture_set(CoreRequest, &CancelFlag, &CoreProgress, &ActualBpp, CoreError);
 	if (bOk && !FFileHelper::LoadFileToArray(OutFileBytes, *TempPath))
 	{
 		CoreError = "Failed to read the temporary .ntc file.";
@@ -79,5 +82,6 @@ bool NTCCompressTextureSet(
 		return false;
 	}
 	OutError.Reset();
+	OutActualBitsPerPixel = ActualBpp;
 	return true;
 }
