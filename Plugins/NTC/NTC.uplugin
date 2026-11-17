@@ -1,0 +1,33 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.2.0",
+	"FriendlyName": "NTC",
+	"Description": "NVIDIA Neural Texture Compression 的 On-Load 插件。把 .ntc 解成 BCn 再交给普通材质采样。不省显存，也不实现 On-Sample。",
+	"Category": "Rendering",
+	"CreatedBy": "cn2005",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": true,
+	"IsBetaVersion": true,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"EnabledByDefault": true,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
+	"Modules": [
+		{
+			"Name": "NTC",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		},
+		{
+			"Name": "NTCEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}

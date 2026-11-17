@@ -1,0 +1,465 @@
+#include "NTCCompressJob.h"
+
+#include "NTCCompress.h"
+#include "NTCLog.h"
+#include "NTCSemantic.h"
+#include "NTCTextureSet.h"
+
+#include "Async/Async.h"
+#include "Containers/Ticker.h"
+#include "Engine/Texture2D.h"
+#include "ImageCore.h"
+
+namespace
+{
+
+FTSTicker::FDelegateHandle GTicker;
+TMap<TWeakObjectPtr<UNTCTextureSet>, double> GPending;
+TMap<TWeakObjectPtr<UNTCTextureSet>, TSharedPtr<TAtomic<bool>>> GCancelFlags;
+
+int32 AlignDim(const int32 Value)
+{
+	return FMath::Max(4, (Value + 3) & ~3);
+}
+
+int32 MipLimit(int32 Width, int32 Height)
+{
+	int32 Mips = 1;
+	while ((Width > 1 || Height > 1) && Mips < 16)
+	{
+		Width = FMath::Max(1, Width / 2);
+		Height = FMath::Max(1, Height / 2);
+		++Mips;
+	}
+	return Mips;
+}
+
+void DownsampleRGBA8(const TArray<uint8>& Source, const int32 SourceWidth, const int32 SourceHeight, TArray<uint8>& Dest, int32& DestWidth, int32& DestHeight)
+{
+	DestWidth = FMath::Max(1, SourceWidth / 2);
+	DestHeight = FMath::Max(1, SourceHeight / 2);
+	Dest.SetNumUninitialized(DestWidth * DestHeight * 4);
+	for (int32 Y = 0; Y < DestHeight; ++Y)
+	{
+		for (int32 X = 0; X < DestWidth; ++X)
+		{
+			int32 Accumulator[4] = {0, 0, 0, 0};
+			int32 Count = 0;
+			for (int32 OffsetY = 0; OffsetY < 2; ++OffsetY)
+			{
+				for (int32 OffsetX = 0; OffsetX < 2; ++OffsetX)
+				{
+					const int32 SampleX = FMath::Min(X * 2 + OffsetX, SourceWidth - 1);
+					const int32 SampleY = FMath::Min(Y * 2 + OffsetY, SourceHeight - 1);
+					const uint8* Pixel = Source.GetData() + (SampleY * SourceWidth + SampleX) * 4;
+					for (int32 Channel = 0; Channel < 4; ++Channel)
+					{
+						Accumulator[Channel] += Pixel[Channel];
+					}
+					++Count;
+				}
+			}
+			uint8* Out = Dest.GetData() + (Y * DestWidth + X) * 4;
+			for (int32 Channel = 0; Channel < 4; ++Channel)
+			{
+				Out[Channel] = static_cast<uint8>(Accumulator[Channel] / Count);
+			}
+		}
+	}
+}
+
+uint8 Quantize(const float Value)
+{
+	return static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(Value * 255.f), 0, 255));
+}
+
+void Renormalize(FImage& Image)
+{
+	const FImageView View = Image;
+	FLinearColor* Pixels = static_cast<FLinearColor*>(View.RawData);
+	const int32 Count = Image.SizeX * Image.SizeY;
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		FVector Normal(Pixels[Index].R * 2.f - 1.f, Pixels[Index].G * 2.f - 1.f, Pixels[Index].B * 2.f - 1.f);
+		if (!Normal.Normalize())
+		{
+			Normal = FVector(0.f, 0.f, 1.f);
+		}
+		Pixels[Index].R = Normal.X * 0.5f + 0.5f;
+		Pixels[Index].G = Normal.Y * 0.5f + 0.5f;
+		Pixels[Index].B = Normal.Z * 0.5f + 0.5f;
+		Pixels[Index].A = 1.f;
+	}
+}
+
+TArray<uint8> QuantizeImage(const FImage& Image)
+{
+	const FImageView View = Image;
+	const FLinearColor* Pixels = static_cast<const FLinearColor*>(View.RawData);
+	TArray<uint8> Bytes;
+	const int32 Count = Image.SizeX * Image.SizeY;
+	Bytes.SetNumUninitialized(Count * 4);
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		Bytes[Index * 4 + 0] = Quantize(Pixels[Index].R);
+		Bytes[Index * 4 + 1] = Quantize(Pixels[Index].G);
+		Bytes[Index * 4 + 2] = Quantize(Pixels[Index].B);
+		Bytes[Index * 4 + 3] = Quantize(Pixels[Index].A);
+	}
+	return Bytes;
+}
+
+void DownsampleNormal(const FImage& Source, FImage& Dest)
+{
+	Dest.Init(FMath::Max(1, Source.SizeX / 2), FMath::Max(1, Source.SizeY / 2), ERawImageFormat::RGBA32F, EGammaSpace::Linear);
+	const FImageView SourceView = Source;
+	const FImageView DestView = Dest;
+	const FLinearColor* In = static_cast<const FLinearColor*>(SourceView.RawData);
+	FLinearColor* Out = static_cast<FLinearColor*>(DestView.RawData);
+	for (int32 Y = 0; Y < Dest.SizeY; ++Y)
+	{
+		for (int32 X = 0; X < Dest.SizeX; ++X)
+		{
+			FVector Accumulator = FVector::ZeroVector;
+			int32 Count = 0;
+			for (int32 OffsetY = 0; OffsetY < 2; ++OffsetY)
+			{
+				for (int32 OffsetX = 0; OffsetX < 2; ++OffsetX)
+				{
+					const int32 SampleX = FMath::Min(X * 2 + OffsetX, Source.SizeX - 1);
+					const int32 SampleY = FMath::Min(Y * 2 + OffsetY, Source.SizeY - 1);
+					const FLinearColor& Pixel = In[SampleY * Source.SizeX + SampleX];
+					Accumulator += FVector(Pixel.R * 2.f - 1.f, Pixel.G * 2.f - 1.f, Pixel.B * 2.f - 1.f);
+					++Count;
+				}
+			}
+			Accumulator /= static_cast<double>(Count);
+			if (!Accumulator.Normalize())
+			{
+				Accumulator = FVector(0.f, 0.f, 1.f);
+			}
+			FLinearColor& Pixel = Out[Y * Dest.SizeX + X];
+			Pixel.R = Accumulator.X * 0.5f + 0.5f;
+			Pixel.G = Accumulator.Y * 0.5f + 0.5f;
+			Pixel.B = Accumulator.Z * 0.5f + 0.5f;
+			Pixel.A = 1.f;
+		}
+	}
+}
+
+TArray<uint8> SwizzleBgra(const FImage& Image)
+{
+	const FImageView View = Image;
+	const uint8* Source = static_cast<const uint8*>(View.RawData);
+	const int32 Count = Image.SizeX * Image.SizeY;
+	TArray<uint8> Bytes;
+	Bytes.SetNumUninitialized(Count * 4);
+	for (int32 Index = 0; Index < Count; ++Index)
+	{
+		Bytes[Index * 4 + 0] = Source[Index * 4 + 2];
+		Bytes[Index * 4 + 1] = Source[Index * 4 + 1];
+		Bytes[Index * 4 + 2] = Source[Index * 4 + 0];
+		Bytes[Index * 4 + 3] = Source[Index * 4 + 3];
+	}
+	return Bytes;
+}
+
+bool HasMeaningfulAlpha(const TArray<uint8>& Rgba)
+{
+	for (int32 Index = 3; Index < Rgba.Num(); Index += 4)
+	{
+		if (Rgba[Index] != 255)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool BuildMips(TArray<uint8> Base, const int32 Width, const int32 Height, const bool bNormal, TArray<TArray<uint8>>& OutMips, FString& Error)
+{
+	if (bNormal)
+	{
+		return false;
+	}
+	OutMips.Reset();
+	OutMips.Add(MoveTemp(Base));
+	int32 MipWidth = Width;
+	int32 MipHeight = Height;
+	const int32 Limit = MipLimit(Width, Height);
+	while (OutMips.Num() < Limit)
+	{
+		TArray<uint8> Next;
+		int32 NextWidth = 0;
+		int32 NextHeight = 0;
+		DownsampleRGBA8(OutMips.Last(), MipWidth, MipHeight, Next, NextWidth, NextHeight);
+		OutMips.Add(MoveTemp(Next));
+		MipWidth = NextWidth;
+		MipHeight = NextHeight;
+	}
+	Error.Reset();
+	return true;
+}
+
+bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FString& Signature, FString& Error)
+{
+	int32 TargetWidth = 0;
+	int32 TargetHeight = 0;
+	for (const FNTCChannelSlot& Slot : TextureSet->Channels)
+	{
+		if (!Slot.Source)
+		{
+			continue;
+		}
+		if (Slot.Source->Source.GetNumMips() <= 0 || Slot.Source->Source.GetSizeX() <= 0)
+		{
+			Error = FString::Printf(TEXT("%s has no CPU-readable source. Render targets and virtual textures cannot be trained."), *Slot.Source->GetName());
+			return false;
+		}
+		TargetWidth = AlignDim(Slot.Source->Source.GetSizeX());
+		TargetHeight = AlignDim(Slot.Source->Source.GetSizeY());
+		break;
+	}
+	if (TargetWidth <= 0 || TargetHeight <= 0)
+	{
+		Error = TEXT("No source textures are assigned.");
+		return false;
+	}
+
+	TArray<FNTCSignatureSlot> SignatureSlots;
+	TSet<ENTCChannelSemantic> Seen;
+	int32 TotalChannels = 0;
+	Request = FNTCCompressRequest();
+	Request.Width = TargetWidth;
+	Request.Height = TargetHeight;
+	Request.Mips = MipLimit(TargetWidth, TargetHeight);
+	Request.BitsPerPixel = TextureSet->BitsPerPixel;
+	Request.TrainingSteps = TextureSet->TrainingSteps;
+
+	for (const FNTCChannelSlot& Slot : TextureSet->Channels)
+	{
+		if (!Slot.Source)
+		{
+			continue;
+		}
+		if (Seen.Contains(Slot.Semantic))
+		{
+			Error = FString::Printf(TEXT("Semantic %s is assigned more than once."), NTCCanonicalSemanticKey(Slot.Semantic));
+			return false;
+		}
+		Seen.Add(Slot.Semantic);
+
+		FImage SourceImage;
+		if (!Slot.Source->Source.GetMipImage(SourceImage, 0))
+		{
+			Error = FString::Printf(TEXT("Failed to read %s."), *Slot.Source->GetName());
+			return false;
+		}
+
+		FNTCCompressChannel Channel;
+		Channel.Name = NTCCanonicalSemanticKey(Slot.Semantic);
+		Channel.bSRGB = NTCIsSRGB(Slot.Semantic);
+		Channel.BcFormat = static_cast<int32>(NTCBlockFormat(Slot.Semantic));
+
+		if (Slot.Semantic == ENTCChannelSemantic::Normal)
+		{
+			FImage Linear;
+			SourceImage.CopyTo(Linear, ERawImageFormat::RGBA32F, EGammaSpace::Linear);
+			if (Linear.SizeX != TargetWidth || Linear.SizeY != TargetHeight)
+			{
+				FImage Resized;
+				FImageCore::ResizeImageAllocDest(Linear, Resized, TargetWidth, TargetHeight, ERawImageFormat::RGBA32F, EGammaSpace::Linear);
+				Linear = MoveTemp(Resized);
+			}
+			Renormalize(Linear);
+			FImage Mip = Linear;
+			const int32 Limit = Request.Mips;
+			for (int32 MipIndex = 0; MipIndex < Limit; ++MipIndex)
+			{
+				Channel.MipRGBA8.Add(QuantizeImage(Mip));
+				if (MipIndex + 1 == Limit)
+				{
+					break;
+				}
+				FImage Next;
+				DownsampleNormal(Mip, Next);
+				Mip = MoveTemp(Next);
+			}
+			Channel.NumChannels = 3;
+		}
+		else
+		{
+			const EGammaSpace Gamma = Channel.bSRGB ? EGammaSpace::sRGB : EGammaSpace::Linear;
+			FImage Converted;
+			SourceImage.CopyTo(Converted, ERawImageFormat::BGRA8, Gamma);
+			if (Converted.SizeX != TargetWidth || Converted.SizeY != TargetHeight)
+			{
+				FImage Resized;
+				FImageCore::ResizeImageAllocDest(Converted, Resized, TargetWidth, TargetHeight, ERawImageFormat::BGRA8, Gamma);
+				Converted = MoveTemp(Resized);
+			}
+			TArray<uint8> Base = SwizzleBgra(Converted);
+			const bool bAlpha = Slot.Semantic == ENTCChannelSemantic::Albedo && HasMeaningfulAlpha(Base);
+			Channel.NumChannels = NTCChannelCount(Slot.Semantic, bAlpha);
+			if (!BuildMips(MoveTemp(Base), TargetWidth, TargetHeight, false, Channel.MipRGBA8, Error))
+			{
+				return false;
+			}
+		}
+
+		TotalChannels += Channel.NumChannels;
+		FNTCSignatureSlot SignatureSlot;
+		SignatureSlot.SemanticKey = Channel.Name;
+		SignatureSlot.AssetPath = Slot.Source->GetPathName();
+		SignatureSlot.Width = Slot.Source->Source.GetSizeX();
+		SignatureSlot.Height = Slot.Source->Source.GetSizeY();
+		SignatureSlots.Add(SignatureSlot);
+		Request.Channels.Add(MoveTemp(Channel));
+	}
+
+	if (TotalChannels <= 0 || TotalChannels > 16)
+	{
+		Error = FString::Printf(TEXT("Channel count must be 1..16, got %d."), TotalChannels);
+		return false;
+	}
+	Signature = NTCBuildSourceSignature(Request.BitsPerPixel, Request.TrainingSteps, NTCGetLibraryVersion(), SignatureSlots);
+	return true;
+}
+
+void StartCompress(UNTCTextureSet* TextureSet)
+{
+	FNTCCompressRequest Request;
+	FString Signature;
+	FString Error;
+	if (!PrepareRequest(TextureSet, Request, Signature, Error))
+	{
+		UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *TextureSet->GetName(), *Error);
+		return;
+	}
+	if (Signature == TextureSet->SourceSignature && TextureSet->GetPayloadSize() > 0)
+	{
+		UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress signature unchanged, skipped"), *TextureSet->GetName());
+		return;
+	}
+
+	if (const TSharedPtr<TAtomic<bool>>* Existing = GCancelFlags.Find(TextureSet))
+	{
+		(*Existing)->Store(true);
+	}
+	TSharedPtr<TAtomic<bool>> Cancel = MakeShared<TAtomic<bool>>();
+	Cancel->Store(false);
+	GCancelFlags.Add(TextureSet, Cancel);
+
+	TWeakObjectPtr<UNTCTextureSet> WeakSet = TextureSet;
+	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress started %dx%d steps=%d"), *TextureSet->GetName(), Request.Width, Request.Height, Request.TrainingSteps);
+
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSet, Request = MoveTemp(Request), Cancel, Signature]() mutable
+	{
+		TArray<uint8> Bytes;
+		FString CompressError;
+		const bool bOk = NTCCompressTextureSet(
+			Request,
+			[WeakSet](const FNTCCompressProgress& Progress)
+			{
+				AsyncTask(ENamedThreads::GameThread, [WeakSet, Progress]()
+				{
+					if (UNTCTextureSet* Set = WeakSet.Get())
+					{
+						Set->TrainingStep = Progress.Step;
+						Set->TrainingStepTotal = Progress.Total;
+						Set->TrainingLoss = Progress.Loss;
+					}
+				});
+			},
+			Cancel.Get(),
+			Bytes,
+			CompressError);
+
+		AsyncTask(ENamedThreads::GameThread, [WeakSet, Cancel, bOk, Bytes = MoveTemp(Bytes), CompressError, Signature]() mutable
+		{
+			UNTCTextureSet* Set = WeakSet.Get();
+			if (!Set || Cancel->Load())
+			{
+				if (Set)
+				{
+					UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress cancelled"), *Set->GetName());
+				}
+				return;
+			}
+			if (!bOk)
+			{
+				UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *Set->GetName(), *CompressError);
+				return;
+			}
+			Set->SetCompressedPayload(Bytes, Signature);
+			Set->MarkPackageDirty();
+			UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes"), *Set->GetName(), Bytes.Num());
+		});
+	});
+}
+
+bool TickPending(float)
+{
+	const double Now = FPlatformTime::Seconds();
+	TArray<TWeakObjectPtr<UNTCTextureSet>> Due;
+	for (const TPair<TWeakObjectPtr<UNTCTextureSet>, double>& Pair : GPending)
+	{
+		if (Pair.Value <= Now)
+		{
+			Due.Add(Pair.Key);
+		}
+	}
+	for (const TWeakObjectPtr<UNTCTextureSet>& Key : Due)
+	{
+		GPending.Remove(Key);
+		if (UNTCTextureSet* TextureSet = Key.Get())
+		{
+			StartCompress(TextureSet);
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+void NTCEditor_Compress(UNTCTextureSet* TextureSet, const bool bDebounced)
+{
+	if (!TextureSet)
+	{
+		return;
+	}
+	if (!bDebounced)
+	{
+		GPending.Remove(TextureSet);
+		StartCompress(TextureSet);
+		return;
+	}
+	GPending.Add(TextureSet, FPlatformTime::Seconds() + 0.8);
+}
+
+void NTCEditor_Cancel(UNTCTextureSet* TextureSet)
+{
+	GPending.Remove(TextureSet);
+	if (const TSharedPtr<TAtomic<bool>>* Cancel = GCancelFlags.Find(TextureSet))
+	{
+		(*Cancel)->Store(true);
+	}
+}
+
+void NTCEditor_StartTicker()
+{
+	if (!GTicker.IsValid())
+	{
+		GTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&TickPending), 0.1f);
+	}
+}
+
+void NTCEditor_StopTicker()
+{
+	if (GTicker.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(GTicker);
+		GTicker.Reset();
+	}
+	GPending.Reset();
+}
