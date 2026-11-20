@@ -24,23 +24,26 @@ const TCHAR* ModeLabel(const ENTCInferenceMode Mode)
 	}
 }
 
-FName ResolveParameterName(const UNTCMaterialBinding& Binding, const UNTCTextureSet& TextureSet, const ENTCChannelSemantic Semantic)
+FMaterialParameterInfo ResolveParameterInfo(const UNTCMaterialBinding& Binding, const UNTCTextureSet& TextureSet, const int32 SlotIndex)
 {
+	const FNTCChannelSlot& Slot = TextureSet.Channels[SlotIndex];
+	// 优先精确匹配 SlotIndex 的 remap，再回退到按 Semantic 匹配的 remap。
 	for (const FNTCParameterRemap& Remap : Binding.ParameterRemap)
 	{
-		if (Remap.Semantic == Semantic && !Remap.ParameterName.IsNone())
+		if (Remap.SlotIndex == SlotIndex && !Remap.ParameterName.IsNone())
 		{
-			return Remap.ParameterName;
+			return FMaterialParameterInfo(Remap.ParameterName, Remap.ParameterAssociation, Remap.ParameterLayerIndex);
 		}
 	}
-	for (const FNTCChannelSlot& Slot : TextureSet.Channels)
+	for (const FNTCParameterRemap& Remap : Binding.ParameterRemap)
 	{
-		if (Slot.Semantic == Semantic && !Slot.ParameterName.IsNone())
+		if (Remap.SlotIndex == INDEX_NONE && Remap.Semantic == Slot.Semantic && !Remap.ParameterName.IsNone())
 		{
-			return Slot.ParameterName;
+			return FMaterialParameterInfo(Remap.ParameterName, Remap.ParameterAssociation, Remap.ParameterLayerIndex);
 		}
 	}
-	return NTCDefaultParameterName(Semantic);
+	const FName Name = !Slot.ParameterName.IsNone() ? Slot.ParameterName : NTCDefaultParameterName(Slot.Semantic);
+	return FMaterialParameterInfo(Name, Slot.ParameterAssociation, Slot.ParameterLayerIndex);
 }
 
 } // namespace
@@ -96,16 +99,22 @@ bool UNTCMaterialBinding::ApplyToMaterial()
 	}
 
 	int32 Applied = 0;
-	for (const FNTCChannelSlot& Slot : TextureSet->Channels)
+	for (int32 SlotIndex = 0; SlotIndex < TextureSet->Channels.Num(); ++SlotIndex)
 	{
-		UTexture2D* Texture = TextureSet->GetTextureBySemantic(Slot.Semantic);
+		const FNTCChannelSlot& Slot = TextureSet->Channels[SlotIndex];
+		UTexture2D* Texture = TextureSet->GetTextureBySlot(SlotIndex);
 		if (!Texture)
 		{
-			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Apply no decoded texture for %s"), *GetName(), NTCCanonicalSemanticKey(Slot.Semantic));
+			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Apply no decoded texture for slot %d (%s)"),
+				*GetName(), SlotIndex, *TextureSet->GetChannelKeyForSlot(SlotIndex));
 			continue;
 		}
-		const FName ParameterName = ResolveParameterName(*this, *TextureSet, Slot.Semantic);
-		MaterialInstance->SetTextureParameterValue(ParameterName, Texture);
+		const FMaterialParameterInfo ParamInfo = ResolveParameterInfo(*this, *TextureSet, SlotIndex);
+		if (ParamInfo.Name.IsNone())
+		{
+			continue;
+		}
+		MaterialInstance->SetTextureParameterValueByInfo(ParamInfo, Texture);
 		++Applied;
 	}
 	if (Applied == 0)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Materials/MaterialLayersFunctions.h"
 #include "NTCInferenceMode.h"
 #include "NTCSemantic.h"
 #include "Serialization/BulkData.h"
@@ -11,6 +12,7 @@ class UTexture2D;
 /**
  * 一条源图在贴图集里的槽。
  * 语义决定通道数、sRGB 和 BCn；ParameterName 空着就用 BaseColor / Normal 这套默认名。
+ * ParameterAssociation / ParameterLayerIndex 用于支持 Layered Material 与 Material Function 的层参数。
  */
 USTRUCT(BlueprintType)
 struct FNTCChannelSlot
@@ -23,6 +25,14 @@ struct FNTCChannelSlot
 	/** 空则用该语义的默认材质参数名。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
 	FName ParameterName;
+
+	/** 材质参数所属域：普通材质为 GlobalParameter；材质层为 LayerParameter / BlendParameter。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	TEnumAsByte<EMaterialParameterAssociation> ParameterAssociation = GlobalParameter;
+
+	/** 材质层索引；GlobalParameter 时固定为 INDEX_NONE (-1)。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	int32 ParameterLayerIndex = INDEX_NONE;
 
 #if WITH_EDITORONLY_DATA
 	/** 只在编辑器里。蓝图看不到它，因为打包后这个字段不存在。 */
@@ -85,6 +95,13 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "NTC")
 	UTexture2D* GetTextureBySemantic(ENTCChannelSemantic Semantic);
+
+	/** 按槽位索引取解码后的贴图：支持同一语义出现多次（如多层材质 / Detail 贴图），同时兼容旧 .ntc。 */
+	UFUNCTION(BlueprintCallable, Category = "NTC")
+	UTexture2D* GetTextureBySlot(int32 SlotIndex);
+
+	/** 生成写入 .ntc 的通道键：单次出现的语义保持规范键兼容旧资产，重复语义追加 #SlotIndex 消歧。 */
+	FString GetChannelKeyForSlot(int32 SlotIndex) const;
 
 	UFUNCTION(BlueprintCallable, Category = "NTC")
 	void InvalidateDecoded();

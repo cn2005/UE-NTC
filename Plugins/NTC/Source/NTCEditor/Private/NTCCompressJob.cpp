@@ -228,9 +228,14 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 		{
 			continue;
 		}
+		if (Slot.Source->VirtualTextureStreaming)
+		{
+			Error = FString::Printf(TEXT("%s uses Virtual Texture Streaming. v1 On-Load decodes regular UTexture2D and cannot bind to VT samplers."), *Slot.Source->GetName());
+			return false;
+		}
 		if (Slot.Source->Source.GetNumMips() <= 0 || Slot.Source->Source.GetSizeX() <= 0)
 		{
-			Error = FString::Printf(TEXT("%s has no CPU-readable source. Render targets and virtual textures cannot be trained."), *Slot.Source->GetName());
+			Error = FString::Printf(TEXT("%s has no CPU-readable source. Render targets and procedural textures cannot be trained."), *Slot.Source->GetName());
 			return false;
 		}
 		TargetWidth = AlignDim(Slot.Source->Source.GetSizeX());
@@ -244,7 +249,6 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 	}
 
 	TArray<FNTCSignatureSlot> SignatureSlots;
-	TSet<ENTCChannelSemantic> Seen;
 	int32 TotalChannels = 0;
 	Request = FNTCCompressRequest();
 	Request.Width = TargetWidth;
@@ -253,18 +257,23 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 	Request.BitsPerPixel = TextureSet->BitsPerPixel;
 	Request.TrainingSteps = TextureSet->TrainingSteps;
 
-	for (const FNTCChannelSlot& Slot : TextureSet->Channels)
+	for (int32 SlotIndex = 0; SlotIndex < TextureSet->Channels.Num(); ++SlotIndex)
 	{
+		const FNTCChannelSlot& Slot = TextureSet->Channels[SlotIndex];
 		if (!Slot.Source)
 		{
 			continue;
 		}
-		if (Seen.Contains(Slot.Semantic))
+		if (Slot.Source->VirtualTextureStreaming)
 		{
-			Error = FString::Printf(TEXT("Semantic %s is assigned more than once."), NTCCanonicalSemanticKey(Slot.Semantic));
+			Error = FString::Printf(TEXT("%s uses Virtual Texture Streaming. v1 On-Load decodes regular UTexture2D and cannot bind to VT samplers."), *Slot.Source->GetName());
 			return false;
 		}
-		Seen.Add(Slot.Semantic);
+		if (Slot.Source->Source.GetNumMips() <= 0 || Slot.Source->Source.GetSizeX() <= 0)
+		{
+			Error = FString::Printf(TEXT("%s has no CPU-readable source."), *Slot.Source->GetName());
+			return false;
+		}
 
 		FImage SourceImage;
 		if (!Slot.Source->Source.GetMipImage(SourceImage, 0))
@@ -274,7 +283,7 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 		}
 
 		FNTCCompressChannel Channel;
-		Channel.Name = NTCCanonicalSemanticKey(Slot.Semantic);
+		Channel.Name = TextureSet->GetChannelKeyForSlot(SlotIndex);
 		Channel.bSRGB = NTCIsSRGB(Slot.Semantic);
 		Channel.BcFormat = static_cast<int32>(NTCBlockFormat(Slot.Semantic));
 
@@ -316,7 +325,8 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 				Converted = MoveTemp(Resized);
 			}
 			TArray<uint8> Base = SwizzleBgra(Converted);
-			const bool bAlpha = Slot.Semantic == ENTCChannelSemantic::Albedo && HasMeaningfulAlpha(Base);
+			const bool bCheckAlpha = Slot.Semantic == ENTCChannelSemantic::Albedo || Slot.Semantic == ENTCChannelSemantic::ColorSRGB;
+			const bool bAlpha = bCheckAlpha && HasMeaningfulAlpha(Base);
 			Channel.NumChannels = NTCChannelCount(Slot.Semantic, bAlpha);
 			if (!BuildMips(MoveTemp(Base), TargetWidth, TargetHeight, false, Channel.MipRGBA8, Error))
 			{
@@ -501,6 +511,42 @@ void NTCEditor_EnqueueCompress(UNTCTextureSet* TextureSet)
 	}
 	GCompressQueue.AddUnique(TextureSet);
 	PumpQueue();
+}
+
+bool NTCEditor_CompressSync(UNTCTextureSet* TextureSet, FString& OutError)
+{
+	if (!TextureSet)
+	{
+		OutError = TEXT("TextureSet is null.");
+		return false;
+	}
+	FNTCCompressRequest Request;
+	FString Signature;
+	if (!PrepareRequest(TextureSet, Request, Signature, OutError))
+	{
+		UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *TextureSet->GetName(), *OutError);
+		return false;
+	}
+	if (Signature == TextureSet->SourceSignature && TextureSet->GetPayloadSize() > 0)
+	{
+		UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress signature unchanged, skipped"), *TextureSet->GetName());
+		OutError.Reset();
+		return true;
+	}
+
+	TArray<uint8> Bytes;
+	float ActualBpp = 0.f;
+	if (!NTCCompressTextureSet(Request, nullptr, nullptr, Bytes, ActualBpp, OutError))
+	{
+		UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *TextureSet->GetName(), *OutError);
+		return false;
+	}
+	TextureSet->SetCompressedPayload(Bytes, Signature, ActualBpp);
+	TextureSet->MarkPackageDirty();
+	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"),
+		*TextureSet->GetName(), Bytes.Num(), ActualBpp);
+	OutError.Reset();
+	return true;
 }
 
 void NTCEditor_Cancel(UNTCTextureSet* TextureSet)

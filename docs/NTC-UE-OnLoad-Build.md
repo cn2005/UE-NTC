@@ -77,3 +77,25 @@ DX12 解码路径里 `enableCooperativeVector = false`。当前公开驱动上�
 | `Mode = None` 跳过 | `EnsureDecoded()` 返回 `false`；`ApplyToMaterial()` 打印 `Phase=Apply skipped` 并返回 `true`，不触发解码 |
 | 首次解码耗时（含冷启动） | `decode_ms = 2990.07 ms`（含独立 DX12 设备 + LibNTC Context + PSO 首次创建、5 张 2K 解压 + BCn 块压缩 + readback）；`upload_ms = 2.81 ms`（创建 5 张 `UTexture2D` + `UpdateResource`）；合计 `2992.88 ms` |
 | 重复 Apply 缓存复用（3 轮） | 仅第 1 轮触发 `Phase=Decode`；第 2、3 轮直接命中缓存，复用的 MID（`MID_M_PBR_Master_0`）与 `UTexture2D`（`/Engine/Transient.Texture2D_0`）对象指针完全一致，无重复创建与纹理泄漏 |
+
+---
+
+## 2026-11-20：通用材质兼容扩展与 8 项鲁棒性实测
+
+### 新增能力
+1. **通用通道语义**（[NTCSemantic.h](file:///e:/work/NTC/Plugins/NTC/Source/NTC/Public/NTCSemantic.h)）：在保留原有 6 种 PBR 语义二进制兼容的前提下，追加 `LinearRGB`（ORM / ARM / MRAO，3 通道 BC7 Linear）、`LinearRGBA`（4 通道 BC7 Linear）、`ColorSRGB`（3/4 通道自动 Alpha BC7 sRGB）、`Grayscale`（Height / Opacity / Mask，1 通道 BC4 Linear），并新增 `NTCInferSemanticFromTexture()` 对任意自定义命名参数按贴图压缩设置与 `SRGB` 自动推断语义。
+2. **多层材质与同语义多槽位**（[NTCTextureSet.h](file:///e:/work/NTC/Plugins/NTC/Source/NTC/Public/NTCTextureSet.h)、[NTCMaterialBinding.h](file:///e:/work/NTC/Plugins/NTC/Source/NTC/Public/NTCMaterialBinding.h)）：`FNTCChannelSlot` 与 `FNTCParameterRemap` 新增 `ParameterAssociation`、`ParameterLayerIndex` 与 `SlotIndex`，运行时统一走 `SetTextureParameterValueByInfo()`；重复语义槽位在 `.ntc` 中自动用 `<canonical>#<SlotIndex>` 消歧，单次出现语义保持原规范键，向后兼容既有资产。
+3. **护栏与批处理入口**：显式拒绝 `VirtualTextureStreaming` 贴图与超 16 通道预算并给出明确错误；新增 `UNTCEditorLibrary`（`CompressTextureSetSync` / `BindFolder`）供 Python 与自动化测试调用。
+
+### 8 项自动化鲁棒性测试结果（`UnrealEditor-Cmd` + 真实 CUDA / DX12）
+
+| # | 测试项 | 实测结果 |
+| --- | --- | --- |
+| 1 | 旧资产向后兼容（`TS_TestPBR` / `MB_TestPBR`） | PASS；5 张 2K 解码 `decode_ms = 266.43 ms`（驱动 Shader Cache 已暖），`upload_ms = 1.69 ms` |
+| 2 | ORM `LinearRGB` + `Grayscale` 真实 CUDA 压缩 + DX12 解码 | PASS；3 张 2K 压缩 `458 ms`，**热启动解码 `decode_ms = 25.31 ms` / `upload_ms = 1.02 ms`**；校验 `ORM` 与 `Height` 均为 `sRGB=False` |
+| 3 | 同语义多槽（2× Albedo + 2× Normal，含 `LayerParameter`） | PASS；4 张 2K **热启动解码 `decode_ms = 37.68 ms` / `upload_ms = 1.58 ms`**；4 张 `UTexture2D` 对象互不相同 |
+| 4 | `SlotIndex` + `FMaterialParameterInfo` 绑定写入 | PASS；`ApplyToMaterial` 写入 4 个参数成功 |
+| 5 | 源签名未变跳过重训 | PASS；`150.3 ms` 命中签名跳过，不触发 CUDA |
+| 6 | 超 16 通道预算护栏（5× `LinearRGBA` = 20 通道） | PASS；干净拒绝并报 `Channel count must be 1..16, got 20.` |
+| 7 | Virtual Texture 护栏 | PASS；干净拒绝并报 `uses Virtual Texture Streaming` |
+| 8 | 空贴图集 / 空 Payload 护栏 | PASS；`EnsureDecoded` 与 `Compress` 均干净返回 `false`，无崩溃 |

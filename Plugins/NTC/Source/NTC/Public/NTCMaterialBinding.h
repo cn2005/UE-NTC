@@ -2,6 +2,7 @@
 
 #include "Components/ActorComponent.h"
 #include "CoreMinimal.h"
+#include "Materials/MaterialLayersFunctions.h"
 #include "NTCInferenceMode.h"
 #include "NTCSemantic.h"
 #include "NTCMaterialBinding.generated.h"
@@ -18,8 +19,18 @@ struct FNTCParameterRemap
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
 	ENTCChannelSemantic Semantic = ENTCChannelSemantic::Albedo;
 
+	/** 可选：指定映射的槽位索引（>=0 时精确匹配该槽；-1 时按 Semantic 匹配）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	int32 SlotIndex = INDEX_NONE;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
 	FName ParameterName;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	TEnumAsByte<EMaterialParameterAssociation> ParameterAssociation = GlobalParameter;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	int32 ParameterLayerIndex = INDEX_NONE;
 };
 
 /**

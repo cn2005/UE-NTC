@@ -26,6 +26,8 @@ struct FNTCBoundSlot
 	ENTCChannelSemantic Semantic = ENTCChannelSemantic::Albedo;
 	UTexture2D* Texture = nullptr;
 	FName ParameterName;
+	EMaterialParameterAssociation Association = GlobalParameter;
+	int32 LayerIndex = INDEX_NONE;
 };
 
 FString CombinationKey(const TArray<FNTCBoundSlot>& Slots)
@@ -33,7 +35,11 @@ FString CombinationKey(const TArray<FNTCBoundSlot>& Slots)
 	TArray<FNTCBoundSlot> Sorted = Slots;
 	Sorted.Sort([](const FNTCBoundSlot& A, const FNTCBoundSlot& B)
 	{
-		return A.Semantic < B.Semantic;
+		if (A.Semantic != B.Semantic)
+		{
+			return A.Semantic < B.Semantic;
+		}
+		return A.Texture->GetPathName() < B.Texture->GetPathName();
 	});
 	FString Key;
 	for (const FNTCBoundSlot& Slot : Sorted)
@@ -56,6 +62,8 @@ FString CombinationKey(const UNTCTextureSet& TextureSet)
 		Bound.Semantic = Slot.Semantic;
 		Bound.Texture = Slot.Source;
 		Bound.ParameterName = Slot.ParameterName;
+		Bound.Association = Slot.ParameterAssociation;
+		Bound.LayerIndex = Slot.ParameterLayerIndex;
 		Slots.Add(Bound);
 	}
 	return Slots.Num() > 0 ? CombinationKey(Slots) : FString();
@@ -67,14 +75,11 @@ bool CollectSlots(UMaterialInterface* Material, TArray<FNTCBoundSlot>& OutSlots,
 	TArray<FMaterialParameterInfo> Infos;
 	TArray<FGuid> Ids;
 	Material->GetAllTextureParameterInfo(Infos, Ids);
-	TSet<ENTCChannelSemantic> Seen;
+
+	int32 TotalChannels = 0;
+	int32 SkippedVT = 0;
 	for (const FMaterialParameterInfo& Info : Infos)
 	{
-		ENTCChannelSemantic Semantic;
-		if (!NTCTryParseSemantic(Info.Name.ToString(), Semantic))
-		{
-			continue;
-		}
 		UTexture* Texture = nullptr;
 		if (!Material->GetTextureParameterValue(FHashedMaterialParameterInfo(Info), Texture) || !Texture)
 		{
@@ -85,21 +90,43 @@ bool CollectSlots(UMaterialInterface* Material, TArray<FNTCBoundSlot>& OutSlots,
 		{
 			continue;
 		}
-		if (Seen.Contains(Semantic))
+		if (Texture2D->VirtualTextureStreaming)
 		{
-			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=None Phase=Bind skipped extra %s parameter %s"), *Material->GetName(), NTCCanonicalSemanticKey(Semantic), *Info.Name.ToString());
+			++SkippedVT;
+			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=None Phase=Bind skipped Virtual Texture parameter %s (%s)"),
+				*Material->GetName(), *Info.Name.ToString(), *Texture2D->GetName());
 			continue;
 		}
-		Seen.Add(Semantic);
+		if (Texture2D->Source.GetNumMips() <= 0 || Texture2D->Source.GetSizeX() <= 0)
+		{
+			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=None Phase=Bind skipped non-CPU-readable texture %s (%s)"),
+				*Material->GetName(), *Info.Name.ToString(), *Texture2D->GetName());
+			continue;
+		}
+
+		const ENTCChannelSemantic Semantic = NTCInferSemanticFromTexture(Texture2D, Info.Name.ToString());
+		const int32 SlotChannels = NTCChannelCount(Semantic, false);
+		if (TotalChannels + SlotChannels > 16)
+		{
+			UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=None Phase=Bind skipped parameter %s: exceeds 16-channel NTC budget (%d + %d)"),
+				*Material->GetName(), *Info.Name.ToString(), TotalChannels, SlotChannels);
+			continue;
+		}
+		TotalChannels += SlotChannels;
+
 		FNTCBoundSlot Slot;
 		Slot.Semantic = Semantic;
 		Slot.Texture = Texture2D;
 		Slot.ParameterName = Info.Name;
+		Slot.Association = Info.Association;
+		Slot.LayerIndex = Info.Index;
 		OutSlots.Add(Slot);
 	}
 	if (OutSlots.Num() == 0)
 	{
-		OutError = TEXT("no BaseColor/Normal/Roughness/Metallic/AO/Emissive textures");
+		OutError = SkippedVT > 0
+			? TEXT("all texture parameters use Virtual Texture Streaming (not supported by v1 On-Load)")
+			: TEXT("no compressible UTexture2D parameters found");
 		return false;
 	}
 	OutError.Reset();
@@ -136,7 +163,7 @@ UObject* CreateAsset(const FString& Folder, const FString& PreferredName, UClass
 	return Object;
 }
 
-void BindFolder(const FString& Folder)
+void BindFolderInternal(const FString& Folder, const bool bShowDialog, const bool bAutoQueueCompress)
 {
 	FString Path = Folder;
 	Path.RemoveFromEnd(TEXT("/"));
@@ -232,7 +259,9 @@ void BindFolder(const FString& Folder)
 			{
 				FNTCChannelSlot Channel;
 				Channel.Semantic = Slot.Semantic;
-				Channel.ParameterName = NTCDefaultParameterName(Slot.Semantic);
+				Channel.ParameterName = Slot.ParameterName;
+				Channel.ParameterAssociation = Slot.Association;
+				Channel.ParameterLayerIndex = Slot.LayerIndex;
 				Channel.Source = Slot.Texture;
 				TextureSet->Channels.Add(Channel);
 			}
@@ -241,7 +270,7 @@ void BindFolder(const FString& Folder)
 			++CreatedSets;
 		}
 
-		if (TextureSet->GetPayloadSize() <= 0 && !QueuedSets.Contains(TextureSet))
+		if (bAutoQueueCompress && TextureSet->GetPayloadSize() <= 0 && !QueuedSets.Contains(TextureSet))
 		{
 			QueuedSets.Add(TextureSet);
 			NTCEditor_EnqueueCompress(TextureSet);
@@ -279,15 +308,23 @@ void BindFolder(const FString& Folder)
 		}
 		Binding->ParentMaterial = ResolvedParent;
 		Binding->TextureSet = TextureSet;
-		for (const FNTCBoundSlot& Slot : Slots)
+		for (int32 SlotIdx = 0; SlotIdx < Slots.Num(); ++SlotIdx)
 		{
-			if (Slot.ParameterName == NTCDefaultParameterName(Slot.Semantic))
+			const FNTCBoundSlot& Slot = Slots[SlotIdx];
+			const bool bMatchesSlot = TextureSet->Channels.IsValidIndex(SlotIdx)
+				&& TextureSet->Channels[SlotIdx].ParameterName == Slot.ParameterName
+				&& TextureSet->Channels[SlotIdx].ParameterAssociation == Slot.Association
+				&& TextureSet->Channels[SlotIdx].ParameterLayerIndex == Slot.LayerIndex;
+			if (bMatchesSlot)
 			{
 				continue;
 			}
 			FNTCParameterRemap Remap;
 			Remap.Semantic = Slot.Semantic;
+			Remap.SlotIndex = SlotIdx;
 			Remap.ParameterName = Slot.ParameterName;
+			Remap.ParameterAssociation = Slot.Association;
+			Remap.ParameterLayerIndex = Slot.LayerIndex;
 			Binding->ParameterRemap.Add(Remap);
 		}
 		Binding->MarkPackageDirty();
@@ -300,7 +337,10 @@ void BindFolder(const FString& Folder)
 		*Path, MaterialAssets.Num(), CreatedSets, ReusedMaterials, CreatedBindings, Skipped, QueuedSets.Num(), *DestFolder);
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=None Phase=Bind materials=%d sets=%d reused=%d bindings=%d skipped=%d queued=%d"),
 		*Path, MaterialAssets.Num(), CreatedSets, ReusedMaterials, CreatedBindings, Skipped, QueuedSets.Num());
-	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Summary));
+	if (bShowDialog)
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Summary));
+	}
 }
 
 void ExecuteBindFolder(const FToolMenuContext& Context)
@@ -317,7 +357,7 @@ void ExecuteBindFolder(const FToolMenuContext& Context)
 	}
 	for (const FString& Path : FolderContext->SelectedPackagePaths)
 	{
-		BindFolder(Path);
+		BindFolderInternal(Path, true, true);
 	}
 }
 
@@ -337,6 +377,11 @@ void RegisterFolderMenu()
 FDelegateHandle GMenuStartupHandle;
 
 } // namespace
+
+void NTCEditor_BindFolder(const FString& Folder, const bool bShowDialog, const bool bAutoQueueCompress)
+{
+	BindFolderInternal(Folder, bShowDialog, bAutoQueueCompress);
+}
 
 void NTCEditor_RegisterFolderMenu()
 {

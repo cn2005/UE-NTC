@@ -166,6 +166,51 @@ bool UNTCTextureSet::EnsureDecoded()
 	return true;
 }
 
+FString UNTCTextureSet::GetChannelKeyForSlot(const int32 SlotIndex) const
+{
+	if (!Channels.IsValidIndex(SlotIndex))
+	{
+		return FString();
+	}
+	const ENTCChannelSemantic Semantic = Channels[SlotIndex].Semantic;
+	int32 SemanticCount = 0;
+	for (const FNTCChannelSlot& Slot : Channels)
+	{
+		if (Slot.Semantic == Semantic)
+		{
+			++SemanticCount;
+		}
+	}
+	const TCHAR* Canonical = NTCCanonicalSemanticKey(Semantic);
+	if (SemanticCount <= 1)
+	{
+		return FString(Canonical);
+	}
+	return FString::Printf(TEXT("%s#%d"), Canonical, SlotIndex);
+}
+
+UTexture2D* UNTCTextureSet::GetTextureBySlot(const int32 SlotIndex)
+{
+	if (!Channels.IsValidIndex(SlotIndex))
+	{
+		return nullptr;
+	}
+	if (!bDecoded && !EnsureDecoded())
+	{
+		return nullptr;
+	}
+	const FString ExpectedKey = GetChannelKeyForSlot(SlotIndex);
+	for (int32 Index = 0; Index < DecodedNames.Num() && Index < DecodedTextures.Num(); ++Index)
+	{
+		if (DecodedNames[Index].ToString().Equals(ExpectedKey, ESearchCase::IgnoreCase))
+		{
+			return DecodedTextures[Index];
+		}
+	}
+	// 兼容旧版 .ntc：若按槽键未命中，回退到按语义查找。
+	return GetTextureBySemantic(Channels[SlotIndex].Semantic);
+}
+
 UTexture2D* UNTCTextureSet::GetTextureBySemantic(const ENTCChannelSemantic Semantic)
 {
 	if (!bDecoded && !EnsureDecoded())
