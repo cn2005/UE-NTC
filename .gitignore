@@ -1,13 +1,54 @@
-build/
-thirdparty/godot-cpp/
-demo/.godot/
-demo/bin/windows/
-demo/.ntc_cache/
-.cache/
-dist/
-extension_api.json
+# Unreal Engine 构建产物（插件同样适用：Plugins/NTC/Binaries 等）
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/Receipts/
+
+# Visual Studio / Rider / VS Code
+.vs/
+.vscode/
+.idea/
+*.sln
+*.suo
 *.user
+*.opensdf
+*.sdf
+*.opendb
+*.VC.db
+*.VC.opendb
+*.VC.VC.opendb
+*.code-workspace
+
+# Xcode / clang 工具链（非目标平台，防误入）
+*.xcworkspace/
+*.xcodeproj/
+xcuserdata/
+*.dSYM/
+
+# 本地编译产物与临时文件
 *.exe
-demo/assets/pbr4k/
-demo/materials/ntcs/*.ntc
-demo/assets/**/*.ntc
+*.log
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
+
+# NVIDIA RTX NTC SDK 二进制、头文件与压缩包：按许可不入库（见 ThirdParty/LibNTC/README.md）
+Plugins/NTC/ThirdParty/LibNTC/include/
+Plugins/NTC/ThirdParty/LibNTC/**/*.dll
+Plugins/NTC/ThirdParty/LibNTC/**/*.lib
+Plugins/NTC/ThirdParty/LibNTC/**/*.exp
+Plugins/NTC/ThirdParty/LibNTC/**/*.pdb
+Plugins/NTC/ThirdParty/LibNTC/**/*.zip
+Plugins/NTC/ThirdParty/LibNTC/**/*.7z
+
+# 本地独立引擎源码树与打包输出
+/UnrealEngine/
+Host/Packaged_*/
+Host/Build/Windows/FileOpenOrder/
+
+# 本机构建目录（若在仓库根直接编译）
+/build/
+/dist/
+.cache/
