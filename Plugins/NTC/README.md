@@ -2,13 +2,14 @@
 
 本目录是 [Spec §6.1](../../docs/NTC-UE-Spec.md) 的 `Plugins/NTC`。v1 只做 On-Load：省的是包体，解出来是普通 BCn，材质仍是标准采样，不省显存。
 
-Spec 仍是 v0.2。D1 / D3 / D6 还没升进正文。这次实现按 Spec §14 的建议落地，不把建议写成已拍板：
+[Spec v0.3](../../docs/NTC-UE-Spec.md) 已正式拍板 v1 全部决策（D1–D6）：
 
-| 建议 | 这次怎么做 |
+| 决策 | 已拍板方案 |
 | --- | --- |
-| D1 DX12 | 插件自己建 D3D12 设备，不走 UE RHI |
-| D3 BulkData | `.ntc` 字节在 `UNTCTextureSet` 的 `FByteBulkData` 里 |
-| D6 拒绝 | `OnSample` / `Mixed` 打 `LogNTC` 错误并拒绝 `Apply`，不回退成 On-Load |
+| D1 DX12 | 插件自己建 D3D12 设备（A1），不走 UE RHI |
+| D3 BulkData | `.ntc` 字节存在 `UNTCTextureSet` 的 `FByteBulkData` 里 |
+| D5 零引擎改动 | v1 纯插件闭环，不改引擎业务源码 |
+| D6 拒绝非 OnLoad | `OnSample` / `Mixed` 在 UI 中隐藏（`UMETA(Hidden)`），调用 `EnsureDecoded` / `ApplyToMaterial` 打 `LogNTC` 错误并拒绝，不静默回退 |
 
 ## 两层对象
 
@@ -21,6 +22,8 @@ Spec 仍是 v0.2。D1 / D3 / D6 还没升进正文。这次实现按 Spec §14 �
 ## 编辑器
 
 改槽位后等 0.8 秒再训，连续改只训一次。`Compress` 立刻训，`CancelCompress` 在当前 100 步结束后停。签名没变且已有 payload 就跳过。签名只含布局、bpp、步数、LibNTC 版本、每个槽的键、路径和源尺寸，不含像素哈希。
+
+内容浏览器里对文件夹右键，「为文件夹建立 NTC 绑定」。子文件夹一起算。参数名对得上 `BaseColor`、`Normal`、`Roughness`、`Metallic`、`AO`、`Emissive` 的材质会得到一个绑定；贴图组合已经有贴图集的，直接沿用。新贴图集排成一队训练，不并行读进内存。生成的资产在该文件夹的 `NTC` 目录下，命令结束时还没保存。
 
 训练在后台线程。进度写回贴图集是回到游戏线程做的。没有 CUDA 或没放 SDK 时，训练返回错误，编辑器不崩。
 
@@ -39,7 +42,7 @@ Plugins/NTC/
 
 ## SDK
 
-没放 SDK 时 `NTC_WITH_LIBNTC=0`，插件能加载，解码和训练返回「SDK 不在」。LibNTC 的版本还没钉：二进制不在树里，不能把 Godot 侧的 0.10.0 写成 UE 已经锁死的 tag。放齐下面三样后重编，才会链上库：
+当前锁定 `NVIDIA-RTX/RTXNTC` **`v0.10.1-beta`**（头文件取自 `RTXNTC-Library` commit `a8dca62`）。二进制与头文件按 NVIDIA 许可不入库；没放 SDK 时自动回退 `NTC_WITH_LIBNTC=0`，插件仍可编译加载，解码和训练返回「SDK 不在」。放齐下面三样后（刷新 `NTC.Build.cs` 时间戳触发 UBT 重建 makefile）才会以 `NTC_WITH_LIBNTC=1` 链接：
 
 ```text
 Plugins/NTC/ThirdParty/LibNTC/
@@ -48,9 +51,9 @@ Plugins/NTC/ThirdParty/LibNTC/
 └─ bin/Win64/libntc.dll
 ```
 
-`libntc.dll` 延迟加载，并从模块目录 `Host/Binaries/Win64` 加载，不从引擎 exe 目录找。编辑器训练如果旁边有 `cudart64_12.dll`，会一起拷过去。解码用独立 D3D12 设备，不需要 CUDA。
+`libntc.dll` 延迟加载：Editor 下从模块目录加载，Shipping（Monolithic）下从 `FPlatformProcess::BaseDir()` 同目录加载。`v0.10.1-beta` 的 `libntc.dll` 已静态打入 CUDA Runtime，不再需要单独带 `cudart64_12.dll`。解码用独立 D3D12 设备，不需要 CUDA。
 
-这次编译时 SDK 不在磁盘上，DX12 / CUDA 那段没有被编译器看过。
+完整的 SDK 组装（含 `dumpbin` + `lib` 生成 `libntc.lib`）、Cook 剥离与 Shipping 实测见 [docs/NTC-UE-OnLoad-Build.md](../../docs/NTC-UE-OnLoad-Build.md)。
 
 ## 宿主
 

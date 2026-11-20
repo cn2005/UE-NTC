@@ -1,19 +1,18 @@
 # ThirdParty/LibNTC — NVIDIA RTX NTC SDK 放置处
 
-当前为空占位。SDK 二进制**不提交进仓库**（受 NVIDIA RTX SDKs License 约束，且体积大）；
-`.gitignore` 已排除本目录下的 `*.dll` / `*.lib` / `*.pdb` / `*.exp`。
+SDK 二进制与头文件**不提交进仓库**（受 NVIDIA RTX SDKs License 约束）；
+`.gitignore` 已排除本目录下的 `include/` 以及 `*.dll` / `*.lib` / `*.pdb` / `*.exp`。
 
 ## 需要放进来什么
 
 ```text
 Plugins/NTC/ThirdParty/LibNTC/
-├─ include/libntc/          # SDK 的 libraries/RTXNTC-Library/include
-├─ lib/Win64/libntc.lib     # 编译期链接（建议 /DELAYLOAD:libntc.dll）
-└─ bin/Win64/libntc.dll     # 运行期，随 Binaries 拷贝
+├─ include/libntc/          # SDK 子模块 NVIDIA-RTX/RTXNTC-Library @ a8dca62 的 include/libntc/
+├─ lib/Win64/libntc.lib     # 用 dumpbin /exports + lib /def 从 libntc.dll 生成的导入库
+└─ bin/Win64/libntc.dll     # 取自 RTXNTC_windows_x64_v0.10.1b.zip 的 bin/windows-x64/libntc.dll
 ```
 
-来源：`NVIDIA-RTX/RTXNTC`，版本按 [Spec §4.2](../../../../docs/NTC-UE-Spec.md) 钉死（Godot 侧对齐 **0.10.0**，
-UE 落地时重锁并记录 tag）。获取时需接受 NVIDIA 许可，完整条款见
+来源：`NVIDIA-RTX/RTXNTC`，当前锁定 **`v0.10.1-beta`**（组装步骤详见 [docs/NTC-UE-OnLoad-Build.md](../../../../docs/NTC-UE-OnLoad-Build.md)）。获取时需接受 NVIDIA 许可，完整条款见
 [LICENSES/NVIDIA-RTX-SDKs.txt](../../../../LICENSES/NVIDIA-RTX-SDKs.txt)。
 
 ## 接线约定（Phase 0/2 落地时）

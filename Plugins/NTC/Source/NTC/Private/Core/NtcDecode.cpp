@@ -581,29 +581,29 @@ ntc::IContext* GContext = nullptr;
 std::mutex GMutex;
 bool GAttempted = false;
 bool GReady = false;
-std::string GError;
+std::string GRuntimeError;
 
 bool PrepareLocked(std::string& Error)
 {
 	if (GAttempted)
 	{
-		Error = GError;
+		Error = GRuntimeError;
 		return GReady;
 	}
 	GAttempted = true;
 	if (!ntc_is_library_loaded())
 	{
-		GError = "libntc.dll is not loaded. Phase=LoadLibrary";
-		Error = GError;
+		GRuntimeError = "libntc.dll is not loaded. Phase=LoadLibrary";
+		Error = GRuntimeError;
 		return false;
 	}
 
 	GDevice = new FNtcDx12();
-	if (!GDevice->Init(GError))
+	if (!GDevice->Init(GRuntimeError))
 	{
 		delete GDevice;
 		GDevice = nullptr;
-		Error = GError;
+		Error = GRuntimeError;
 		return false;
 	}
 
@@ -617,7 +617,7 @@ bool PrepareLocked(std::string& Error)
 	const ntc::Status Status = ntc::CreateContext(&GContext, Params);
 	if (!GContext || (Status != ntc::Status::Ok && Status != ntc::Status::CudaUnavailable))
 	{
-		GError = std::string("CreateContext failed: ") + ntc::StatusToString(Status) + " " + ntc::GetLastErrorMessage();
+		GRuntimeError = std::string("CreateContext failed: ") + ntc::StatusToString(Status) + " " + ntc::GetLastErrorMessage();
 		if (GContext)
 		{
 			ntc::DestroyContext(GContext);
@@ -625,7 +625,7 @@ bool PrepareLocked(std::string& Error)
 		}
 		delete GDevice;
 		GDevice = nullptr;
-		Error = GError;
+		Error = GRuntimeError;
 		return false;
 	}
 	GReady = true;
@@ -653,7 +653,7 @@ void ntc_runtime_shutdown()
 	GDevice = nullptr;
 	GAttempted = false;
 	GReady = false;
-	GError.clear();
+	GRuntimeError.clear();
 }
 
 bool ntc_decode_file(const uint8_t* FileBytes, const size_t FileSize, NtcDecodeResult& Out, std::string& Error)

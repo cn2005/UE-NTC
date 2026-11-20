@@ -1,3 +1,4 @@
+#include "NTCBindFolder.h"
 #include "NTCCompressJob.h"
 #include "NTCDeveloperSettings.h"
 #include "NTCEditorBridge.h"
@@ -22,6 +23,7 @@ public:
 			NTCEditor_Cancel(TextureSet);
 		});
 		NTCEditor_StartTicker();
+		NTCEditor_RegisterFolderMenu();
 		CookHandle = UE::Cook::FDelegates::ModifyCook.AddRaw(this, &FNTCEditorModule::OnModifyCook);
 		UE_LOG(LogNTC, Display, TEXT("Mode=None Asset=None API=None Phase=Startup NTCEditor"));
 	}
@@ -33,6 +35,7 @@ public:
 			UE::Cook::FDelegates::ModifyCook.Remove(CookHandle);
 			CookHandle.Reset();
 		}
+		NTCEditor_UnregisterFolderMenu();
 		NTCEditor_StopTicker();
 		NTC_SetCompressHandler(nullptr);
 		NTC_SetCancelHandler(nullptr);

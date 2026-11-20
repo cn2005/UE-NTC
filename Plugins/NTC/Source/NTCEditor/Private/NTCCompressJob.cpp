@@ -28,7 +28,11 @@ struct FLiveProgress
 };
 
 TMap<TWeakObjectPtr<UNTCTextureSet>, TSharedPtr<FLiveProgress>> GProgress;
+TArray<TWeakObjectPtr<UNTCTextureSet>> GCompressQueue;
 double GLastProgressPublish = 0.0;
+
+void StartCompress(UNTCTextureSet* TextureSet);
+void PumpQueue();
 
 int32 AlignDim(const int32 Value)
 {
@@ -403,16 +407,18 @@ void StartCompress(UNTCTextureSet* TextureSet)
 				{
 					UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress cancelled"), *Set->GetName());
 				}
-				return;
 			}
-			if (!bOk)
+			else if (!bOk)
 			{
 				UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress %s"), *Set->GetName(), *CompressError);
-				return;
 			}
-			Set->SetCompressedPayload(Bytes, Signature, ActualBpp);
-			Set->MarkPackageDirty();
-			UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"), *Set->GetName(), Bytes.Num(), ActualBpp);
+			else
+			{
+				Set->SetCompressedPayload(Bytes, Signature, ActualBpp);
+				Set->MarkPackageDirty();
+				UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"), *Set->GetName(), Bytes.Num(), ActualBpp);
+			}
+			PumpQueue();
 		});
 	});
 }
@@ -456,6 +462,20 @@ bool TickPending(float)
 	return true;
 }
 
+void PumpQueue()
+{
+	while (GProgress.Num() == 0 && GCompressQueue.Num() > 0)
+	{
+		UNTCTextureSet* Next = GCompressQueue[0].Get();
+		GCompressQueue.RemoveAt(0);
+		if (!Next)
+		{
+			continue;
+		}
+		StartCompress(Next);
+	}
+}
+
 } // namespace
 
 void NTCEditor_Compress(UNTCTextureSet* TextureSet, const bool bDebounced)
@@ -473,6 +493,16 @@ void NTCEditor_Compress(UNTCTextureSet* TextureSet, const bool bDebounced)
 	GPending.Add(TextureSet, FPlatformTime::Seconds() + 0.8);
 }
 
+void NTCEditor_EnqueueCompress(UNTCTextureSet* TextureSet)
+{
+	if (!TextureSet)
+	{
+		return;
+	}
+	GCompressQueue.AddUnique(TextureSet);
+	PumpQueue();
+}
+
 void NTCEditor_Cancel(UNTCTextureSet* TextureSet)
 {
 	GPending.Remove(TextureSet);
@@ -481,6 +511,7 @@ void NTCEditor_Cancel(UNTCTextureSet* TextureSet)
 	{
 		(*Cancel)->Store(true);
 	}
+	PumpQueue();
 }
 
 void NTCEditor_StartTicker()
@@ -500,4 +531,5 @@ void NTCEditor_StopTicker()
 	}
 	GPending.Reset();
 	GProgress.Reset();
+	GCompressQueue.Reset();
 }

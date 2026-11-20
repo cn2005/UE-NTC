@@ -134,6 +134,7 @@ bool UNTCTextureSet::EnsureDecoded()
 	FMemory::Memcpy(Bytes.GetData(), Source, PayloadSize);
 	NtcPayload.Unlock();
 
+	const double DecodeStartTime = FPlatformTime::Seconds();
 	NtcDecodeResult Decoded;
 	std::string Error;
 	if (!ntc_decode_file(Bytes.GetData(), static_cast<size_t>(Bytes.Num()), Decoded, Error))
@@ -141,6 +142,7 @@ bool UNTCTextureSet::EnsureDecoded()
 		UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Decode %s"), *GetName(), UTF8_TO_TCHAR(Error.c_str()));
 		return false;
 	}
+	const double UploadStartTime = FPlatformTime::Seconds();
 
 	UObject* TransientOuter = GetTransientPackage();
 	for (const NtcDecodedTexture& Texture : Decoded.textures)
@@ -155,8 +157,12 @@ bool UNTCTextureSet::EnsureDecoded()
 		DecodedTextures.Add(Created);
 		DecodedNames.Add(UTF8_TO_TCHAR(Texture.name.c_str()));
 	}
+	const double EndTime = FPlatformTime::Seconds();
+	const double DecodeMs = (UploadStartTime - DecodeStartTime) * 1000.0;
+	const double UploadMs = (EndTime - UploadStartTime) * 1000.0;
 	bDecoded = true;
-	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Decode textures=%d %dx%d bpp=%.2f"), *GetName(), DecodedTextures.Num(), Decoded.width, Decoded.height, Decoded.bits_per_pixel);
+	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Decode textures=%d %dx%d bpp=%.2f decode_ms=%.2f upload_ms=%.2f total_ms=%.2f"),
+		*GetName(), DecodedTextures.Num(), Decoded.width, Decoded.height, Decoded.bits_per_pixel, DecodeMs, UploadMs, DecodeMs + UploadMs);
 	return true;
 }
 

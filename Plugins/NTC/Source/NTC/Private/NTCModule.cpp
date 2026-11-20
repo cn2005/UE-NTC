@@ -18,7 +18,13 @@ public:
 	virtual void StartupModule() override
 	{
 #if NTC_WITH_LIBNTC
+#if IS_MONOLITHIC
+		// Monolithic（Shipping 游戏构建）没有独立模块 DLL，FModuleManager::GetModuleFilename 被裁掉；
+		// RuntimeDependencies 把 libntc.dll 拷在可执行文件同目录（BaseDir）。
+		const FString Directory = FPlatformProcess::BaseDir();
+#else
 		const FString Directory = FPaths::GetPath(FModuleManager::Get().GetModuleFilename(TEXT("NTC")));
+#endif
 		const FString DllPath = Directory / TEXT("libntc.dll");
 		GLibNTC = FPlatformProcess::GetDllHandle(*DllPath);
 		ntc_set_library_loaded(GLibNTC != nullptr);

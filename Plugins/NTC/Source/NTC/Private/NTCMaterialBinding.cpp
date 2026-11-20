@@ -4,6 +4,8 @@
 #include "NTCSemantic.h"
 #include "NTCTextureSet.h"
 
+#include "Components/MeshComponent.h"
+#include "GameFramework/Actor.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
 
@@ -113,4 +115,30 @@ bool UNTCMaterialBinding::ApplyToMaterial()
 	}
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Apply parameters=%d"), *GetName(), Applied);
 	return true;
+}
+
+void UNTCMaterialBindingComponent::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (!Binding)
+	{
+		UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=BeginPlay missing Binding"), *GetNameSafe(GetOwner()));
+		return;
+	}
+	if (!Binding->ApplyToMaterial() || !Binding->MaterialInstance)
+	{
+		return;
+	}
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		return;
+	}
+	if (UMeshComponent* Mesh = Owner->FindComponentByClass<UMeshComponent>())
+	{
+		Mesh->SetMaterial(MaterialSlotIndex, Binding->MaterialInstance);
+		UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=BeginPlay applied MID to %s slot %d"),
+			*Binding->GetName(), *Owner->GetName(), MaterialSlotIndex);
+	}
 }

@@ -33,6 +33,7 @@ public class NTC : ModuleRules
 		}
 
 		PublicIncludePaths.Add(IncludeDir);
+		PublicDefinitions.Add("NTC_STATIC=0");
 		PublicAdditionalLibraries.Add(Lib);
 		PublicDelayLoadDLLs.Add("libntc.dll");
 		PublicSystemLibraries.AddRange(new string[]

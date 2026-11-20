@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Components/ActorComponent.h"
 #include "CoreMinimal.h"
 #include "NTCInferenceMode.h"
 #include "NTCSemantic.h"
@@ -51,4 +52,24 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "NTC")
 	bool ApplyToMaterial();
+};
+
+/**
+ * 在 BeginPlay 自动调用 UNTCMaterialBinding::ApplyToMaterial 并将 MID 赋给同 Actor 的 MeshComponent。
+ * 让关卡在 PIE 与打包运行时开箱即用，无需手写蓝图胶水。
+ */
+UCLASS(ClassGroup = (NTC), meta = (BlueprintSpawnableComponent))
+class NTC_API UNTCMaterialBindingComponent : public UActorComponent
+{
+	GENERATED_BODY()
+
+public:
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC")
+	TObjectPtr<UNTCMaterialBinding> Binding;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC", meta = (ClampMin = "0"))
+	int32 MaterialSlotIndex = 0;
+
+protected:
+	virtual void BeginPlay() override;
 };

@@ -17,6 +17,10 @@ public class NTCEditor : ModuleRules
 			"AssetRegistry",
 			"DeveloperSettings",
 			"UnrealEd",
+			"SlateCore",
+			"ToolMenus",
+			"ContentBrowser",
+			"AssetTools",
 			"NTC"
 		});
 	}
