@@ -163,6 +163,50 @@ UObject* CreateAsset(const FString& Folder, const FString& PreferredName, UClass
 	return Object;
 }
 
+UMaterialInterface* ResolveStrippedParentMaterial(UMaterialInterface* Material, const TArray<FNTCBoundSlot>& Slots, const FString& DestFolder)
+{
+	UMaterialInstanceConstant* SourceMIC = Cast<UMaterialInstanceConstant>(Material);
+	if (!SourceMIC)
+	{
+		return Material;
+	}
+	UMaterial* BaseMaterial = SourceMIC->GetMaterial();
+	if (!BaseMaterial)
+	{
+		return Material;
+	}
+
+	// 检查原 MIC（含其父 MI 链）是否存在需要保留的非纹理覆盖（标量、向量、静态开关、基础属性或非 NTC 纹理）。
+	const FString StrippedName = FString::Printf(TEXT("%s_NTC"), *SourceMIC->GetName());
+	UMaterialInstanceConstant* StrippedMI = Cast<UMaterialInstanceConstant>(CreateAsset(DestFolder, StrippedName, UMaterialInstanceConstant::StaticClass()));
+	if (!StrippedMI)
+	{
+		return BaseMaterial;
+	}
+	StrippedMI->SetParentEditorOnly(BaseMaterial, false);
+	StrippedMI->CopyMaterialUniformParametersEditorOnly(SourceMIC, /*bIncludeStaticParams=*/true);
+	StrippedMI->BasePropertyOverrides = SourceMIC->BasePropertyOverrides;
+
+	// 仅剥离已被 NTC 接管的纹理覆盖（断开对源贴图的硬引用），保留所有标量、向量、静态开关与未进 NTC 的辅助贴图。
+	StrippedMI->TextureParameterValues.RemoveAll([&Slots](const FTextureParameterValue& Value)
+	{
+		for (const FNTCBoundSlot& Slot : Slots)
+		{
+			if (Value.ParameterInfo.Name == Slot.ParameterName
+				&& Value.ParameterInfo.Association == Slot.Association
+				&& Value.ParameterInfo.Index == Slot.LayerIndex)
+			{
+				return true;
+			}
+		}
+		return false;
+	});
+
+	StrippedMI->PostEditChange();
+	StrippedMI->MarkPackageDirty();
+	return StrippedMI;
+}
+
 void BindFolderInternal(const FString& Folder, const bool bShowDialog, const bool bAutoQueueCompress)
 {
 	FString Path = Folder;
@@ -205,12 +249,15 @@ void BindFolderInternal(const FString& Folder, const bool bShowDialog, const boo
 
 	TArray<UNTCMaterialBinding*> ExistingBindings;
 	LoadAssets(Registry, UNTCMaterialBinding::StaticClass(), ExistingBindings);
-	TMap<UMaterialInterface*, UNTCMaterialBinding*> BindingByMaterial;
+	TMap<FSoftObjectPath, UNTCMaterialBinding*> BindingByMaterial;
 	for (UNTCMaterialBinding* Binding : ExistingBindings)
 	{
-		if (Binding->ParentMaterial && !BindingByMaterial.Contains(Binding->ParentMaterial))
+		const FSoftObjectPath Key = !Binding->SourceMaterial.IsNull()
+			? Binding->SourceMaterial.ToSoftObjectPath()
+			: FSoftObjectPath(Binding->ParentMaterial);
+		if (Key.IsValid() && !BindingByMaterial.Contains(Key))
 		{
-			BindingByMaterial.Add(Binding->ParentMaterial, Binding);
+			BindingByMaterial.Add(Key, Binding);
 		}
 	}
 
@@ -223,6 +270,11 @@ void BindFolderInternal(const FString& Folder, const bool bShowDialog, const boo
 
 	for (const FAssetData& Asset : MaterialAssets)
 	{
+		// 跳过输出目录 NTC/ 内已经生成的剥离版中间 MI_*_NTC，保证重复执行幂等。
+		if (Asset.PackagePath.ToString().StartsWith(DestFolder))
+		{
+			continue;
+		}
 		UMaterialInterface* Material = Cast<UMaterialInterface>(Asset.GetAsset());
 		if (!Material)
 		{
@@ -276,7 +328,8 @@ void BindFolderInternal(const FString& Folder, const bool bShowDialog, const boo
 			NTCEditor_EnqueueCompress(TextureSet);
 		}
 
-		if (UNTCMaterialBinding** Existing = BindingByMaterial.Find(Material))
+		const FSoftObjectPath MaterialPath(Material);
+		if (UNTCMaterialBinding** Existing = BindingByMaterial.Find(MaterialPath))
 		{
 			if ((*Existing)->TextureSet != TextureSet)
 			{
@@ -295,18 +348,10 @@ void BindFolderInternal(const FString& Folder, const bool bShowDialog, const boo
 			continue;
 		}
 		Binding->Mode = ENTCInferenceMode::OnLoad;
-		// 方案 1（Master + MI）：MI 的贴图覆盖硬引用了源贴图，开启 bStripSourceTexturesWhenCooking 时
-		// 若 ParentMaterial 直接指向 MI 会触发 Cooker 缺失报错。这里对 MIC 优先向上取 Master Material。
-		// 失效条件：若原 MI 还承载了必须保留的标量/静态开关覆盖，需另建不含源贴图覆盖的中间 MI。
-		UMaterialInterface* ResolvedParent = Material;
-		if (UMaterialInstanceConstant* MIC = Cast<UMaterialInstanceConstant>(Material))
-		{
-			if (UMaterial* BaseMaterial = MIC->GetMaterial())
-			{
-				ResolvedParent = BaseMaterial;
-			}
-		}
-		Binding->ParentMaterial = ResolvedParent;
+		// 为 MIC 生成剥离版中间 MI_*_NTC：断开对源贴图的硬引用（保证 Cook 剥离 0 报错），
+		// 同时完整保留原 MI 的标量、向量、静态开关与基础属性覆盖（如 Megascans 的 UV Tiling / Tint / Roughness 乘数）。
+		Binding->ParentMaterial = ResolveStrippedParentMaterial(Material, Slots, DestFolder);
+		Binding->SourceMaterial = Material;
 		Binding->TextureSet = TextureSet;
 		for (int32 SlotIdx = 0; SlotIdx < Slots.Num(); ++SlotIdx)
 		{
@@ -328,7 +373,7 @@ void BindFolderInternal(const FString& Folder, const bool bShowDialog, const boo
 			Binding->ParameterRemap.Add(Remap);
 		}
 		Binding->MarkPackageDirty();
-		BindingByMaterial.Add(Material, Binding);
+		BindingByMaterial.Add(MaterialPath, Binding);
 		++CreatedBindings;
 	}
 

@@ -3,6 +3,13 @@
 	"EngineAssociation": "{C1BFA0F4-41C4-48FF-5DA1-58A5044EE705}",
 	"Category": "",
 	"Description": "NTC plugin host project.",
+	"Modules": [
+		{
+			"Name": "NTCHost",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
 	"Plugins": [
 		{
 			"Name": "NTC",

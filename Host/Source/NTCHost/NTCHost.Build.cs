@@ -10,7 +10,11 @@ public class NTCHost : ModuleRules
 
 		PublicDependencyModuleNames.AddRange(new string[]
 		{
-			"Core"
+			"Core",
+			"CoreUObject",
+			"Engine",
+			"InputCore",
+			"NTC"
 		});
 	}
 }

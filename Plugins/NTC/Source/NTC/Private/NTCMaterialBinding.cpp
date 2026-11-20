@@ -130,24 +130,50 @@ void UNTCMaterialBindingComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (!Binding)
-	{
-		UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=BeginPlay missing Binding"), *GetNameSafe(GetOwner()));
-		return;
-	}
-	if (!Binding->ApplyToMaterial() || !Binding->MaterialInstance)
-	{
-		return;
-	}
 	AActor* Owner = GetOwner();
 	if (!Owner)
 	{
 		return;
 	}
-	if (UMeshComponent* Mesh = Owner->FindComponentByClass<UMeshComponent>())
+
+	auto ApplyEntry = [Owner](UNTCMaterialBinding* EntryBinding, const FName TargetComponentName, const int32 SlotIdx)
 	{
-		Mesh->SetMaterial(MaterialSlotIndex, Binding->MaterialInstance);
-		UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=BeginPlay applied MID to %s slot %d"),
-			*Binding->GetName(), *Owner->GetName(), MaterialSlotIndex);
+		if (!EntryBinding || !EntryBinding->ApplyToMaterial() || !EntryBinding->MaterialInstance)
+		{
+			return;
+		}
+		TInlineComponentArray<UMeshComponent*> Meshes(Owner);
+		for (UMeshComponent* Mesh : Meshes)
+		{
+			if (!Mesh)
+			{
+				continue;
+			}
+			if (!TargetComponentName.IsNone() && Mesh->GetFName() != TargetComponentName)
+			{
+				continue;
+			}
+			if (SlotIdx >= 0 && SlotIdx < Mesh->GetNumMaterials())
+			{
+				Mesh->SetMaterial(SlotIdx, EntryBinding->MaterialInstance);
+			}
+			if (TargetComponentName.IsNone())
+			{
+				break;
+			}
+		}
+	};
+
+	if (Binding)
+	{
+		ApplyEntry(Binding, NAME_None, MaterialSlotIndex);
+	}
+	for (const FNTCActorMaterialSlot& Entry : AdditionalBindings)
+	{
+		ApplyEntry(Entry.Binding, Entry.ComponentName, Entry.MaterialSlotIndex);
+	}
+	if (!Binding && AdditionalBindings.Num() == 0)
+	{
+		UE_LOG(LogNTC, Warning, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=BeginPlay missing Binding"), *GetNameSafe(Owner));
 	}
 }

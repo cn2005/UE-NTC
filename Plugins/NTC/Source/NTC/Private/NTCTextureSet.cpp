@@ -3,6 +3,7 @@
 #include "Core/NtcDecode.h"
 #include "NTCEditorBridge.h"
 #include "NTCLog.h"
+#include "NTCSubsystem.h"
 
 #include "Engine/Texture2D.h"
 #include "TextureResource.h"
@@ -161,6 +162,7 @@ bool UNTCTextureSet::EnsureDecoded()
 	const double DecodeMs = (UploadStartTime - DecodeStartTime) * 1000.0;
 	const double UploadMs = (EndTime - UploadStartTime) * 1000.0;
 	bDecoded = true;
+	UNTCSubsystem::RecordDecodeTiming(DecodedTextures.Num(), static_cast<float>(DecodeMs), static_cast<float>(UploadMs));
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Decode textures=%d %dx%d bpp=%.2f decode_ms=%.2f upload_ms=%.2f total_ms=%.2f"),
 		*GetName(), DecodedTextures.Num(), Decoded.width, Decoded.height, Decoded.bits_per_pixel, DecodeMs, UploadMs, DecodeMs + UploadMs);
 	return true;
