@@ -5,7 +5,7 @@
 This repository is **not** an official NVIDIA or Epic Games product and is not
 sponsored or endorsed by either company.
 
-## 本仓库自带代码（NTC for Unreal Engine / ue-ntc）
+## 本仓库自带代码（NTC for Unreal Engine / UE-NTC）
 
 本仓库自带的 C++ 源码与文档（含 `reference/` 下从 Godot 0.1.1 抢救出的引擎无关代码）采用
 **MIT License**，见 [LICENSE](LICENSE)。

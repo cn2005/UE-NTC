@@ -1,4 +1,4 @@
-# NTC for Unreal Engine (`ue-ntc`)
+# NTC for Unreal Engine (`UE-NTC`)
 
 **English** | [简体中文](README.zh-CN.md)
 
