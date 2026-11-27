@@ -80,6 +80,29 @@ int64 UNTCTextureSet::GetPayloadSize() const
 	return NtcPayload.GetBulkDataSize();
 }
 
+bool UNTCTextureSet::CopyCompressedPayload(TArray<uint8>& OutBytes) const
+{
+	const int64 PayloadSize = NtcPayload.GetBulkDataSize();
+	if (PayloadSize <= 0)
+	{
+		OutBytes.Reset();
+		return false;
+	}
+
+	const void* Source = NtcPayload.LockReadOnly();
+	if (!Source)
+	{
+		NtcPayload.Unlock();
+		OutBytes.Reset();
+		return false;
+	}
+
+	OutBytes.SetNumUninitialized(static_cast<int32>(PayloadSize));
+	FMemory::Memcpy(OutBytes.GetData(), Source, static_cast<size_t>(PayloadSize));
+	NtcPayload.Unlock();
+	return true;
+}
+
 void UNTCTextureSet::SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature, const float InActualBitsPerPixel)
 {
 	InvalidateDecoded();
@@ -124,16 +147,11 @@ bool UNTCTextureSet::EnsureDecoded()
 	}
 
 	TArray<uint8> Bytes;
-	Bytes.SetNumUninitialized(PayloadSize);
-	const void* Source = NtcPayload.LockReadOnly();
-	if (!Source)
+	if (!CopyCompressedPayload(Bytes))
 	{
-		NtcPayload.Unlock();
 		UE_LOG(LogNTC, Error, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Decode failed to lock payload"), *GetName());
 		return false;
 	}
-	FMemory::Memcpy(Bytes.GetData(), Source, PayloadSize);
-	NtcPayload.Unlock();
 
 	const double DecodeStartTime = FPlatformTime::Seconds();
 	NtcDecodeResult Decoded;

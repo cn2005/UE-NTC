@@ -1,5 +1,6 @@
 #include "NTCSubsystem.h"
 
+#include "Core/NtcDecode.h"
 #include "NTCCompress.h"
 #include "NTCInferenceMode.h"
 #include "NTCLog.h"
@@ -60,4 +61,9 @@ void UNTCSubsystem::RecordDecodeTiming(const int32 TextureCount, const float Dec
 	GRuntimeStats.TotalUploadMs += UploadMs;
 	GRuntimeStats.LastDecodeMs = DecodeMs;
 	GRuntimeStats.LastUploadMs = UploadMs;
+}
+
+bool UNTCSubsystem::IsLibraryLoaded()
+{
+	return ntc_is_library_loaded();
 }

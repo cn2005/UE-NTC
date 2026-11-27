@@ -107,6 +107,8 @@ public:
 	void InvalidateDecoded();
 
 	int64 GetPayloadSize() const;
+	/** 只读拷贝 .ntc 压缩载荷字节，供方案 A VT Producer 在不触发 On-Load 全图解码的前提下解析元数据与 Latent。 */
+	bool CopyCompressedPayload(TArray<uint8>& OutBytes) const;
 	void SetCompressedPayload(const TArray<uint8>& Bytes, const FString& NewSignature, float ActualBitsPerPixel);
 
 	UPROPERTY(Transient, DuplicateTransient)

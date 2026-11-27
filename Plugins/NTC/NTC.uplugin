@@ -26,6 +26,11 @@
 			"LoadingPhase": "Default"
 		},
 		{
+			"Name": "NTCVTProducer",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		},
+		{
 			"Name": "NTCEditor",
 			"Type": "Editor",
 			"LoadingPhase": "Default"

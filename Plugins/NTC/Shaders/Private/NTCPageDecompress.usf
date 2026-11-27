@@ -1,0 +1,136 @@
+// Copyright (c) 2026 cn2005. MIT. See LICENSE.
+// 方案 A（PA2）：UE FGlobalShader 封装 LibNTC Inference.hlsli（DP4a INT8 MLP），
+// 按单页（TileSize + 2 * BorderSize）执行缺页推理并直写 VT 物理池槽位。
+
+#include "/Engine/Public/Platform.ush"
+#include "/Plugin/NTCVT/LibNTC/Inference.ush"
+
+Texture2DArray LatentTexture;
+SamplerState LatentSampler;
+ByteAddressBuffer WeightsBuffer;
+RWTexture2D<float4> OutputTexture;
+
+// NtcTextureSetConstants 展平参数（与 InferenceConstants.h 布局一致）
+int4 ColorMips[NTC_MAX_MIPS];
+int4 NetworkWeightOffsets;
+int4 NetworkBiasOffsets;
+int4 NetworkScaleOffsets;
+int ImageWidth;
+int ImageHeight;
+int ImageMips;
+uint ValidChannelMask;
+uint ChannelColorSpaces;
+
+// 单页调度参数
+int2 PageOrigin;
+int2 PageSize;
+int2 DestOrigin;
+int TileSize;
+int MipLevel;
+int FirstChannel;
+int NumChannels;
+int WrapBorder;
+int ConvertToLinear;
+
+int ResolveBorderCoord(int Coord, int Extent, int bWrap)
+{
+	if (Extent <= 1)
+	{
+		return 0;
+	}
+	if (bWrap != 0)
+	{
+		int Mod = Coord % Extent;
+		return Mod < 0 ? (Mod + Extent) : Mod;
+	}
+	return clamp(Coord, 0, Extent - 1);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const int2 LocalPos = int2(DispatchThreadId.xy);
+	if (LocalPos.x >= PageSize.x || LocalPos.y >= PageSize.y)
+	{
+		return;
+	}
+
+	NtcTextureSetConstants Desc;
+	[unroll]
+	for (int i = 0; i < NTC_MAX_MIPS; ++i)
+	{
+		Desc.colorMips[i] = ColorMips[i];
+	}
+	Desc.networkWeightOffsets = NetworkWeightOffsets;
+	Desc.networkBiasOffsets = NetworkBiasOffsets;
+	Desc.networkScaleOffsets = NetworkScaleOffsets;
+	Desc.imageWidth = ImageWidth;
+	Desc.imageHeight = ImageHeight;
+	Desc.imageMips = ImageMips;
+	Desc.pad0 = 0;
+	Desc.validChannelMask = ValidChannelMask;
+	Desc.channelColorSpaces = ChannelColorSpaces;
+	Desc.pad1 = 0;
+	Desc.pad2 = 0;
+
+	const int ClampedMip = clamp(MipLevel, 0, max(ImageMips - 1, 0));
+	const int2 MipDims = NtcGetTextureDimensions(Desc, ClampedMip);
+	const int2 RawTexel = PageOrigin + LocalPos;
+	// 规格 §3.2：当 vLevel 对应的 MipDims < TileSize（尾部小 Mip）时，强制 Clamp 尾部像素而非 Wrap。
+	const int bWrapX = (WrapBorder != 0 && MipDims.x >= TileSize) ? 1 : 0;
+	const int bWrapY = (WrapBorder != 0 && MipDims.y >= TileSize) ? 1 : 0;
+	const int2 Texel = int2(
+		ResolveBorderCoord(RawTexel.x, MipDims.x, bWrapX),
+		ResolveBorderCoord(RawTexel.y, MipDims.y, bWrapY));
+
+	float Outputs[NTC_MLP_OUTPUT_CHANNELS];
+	[unroll]
+	for (int ch = 0; ch < NTC_MLP_OUTPUT_CHANNELS; ++ch)
+	{
+		Outputs[ch] = 0.0f;
+	}
+
+	NtcSampleTextureSet(
+		Desc,
+		LatentTexture,
+		LatentSampler,
+		WeightsBuffer,
+		0u,
+		Texel,
+		ClampedMip,
+		ConvertToLinear != 0,
+		Outputs);
+
+	float4 Result = float4(0.0f, 0.0f, 0.0f, 1.0f);
+	if (NumChannels == 1)
+	{
+		const float V = saturate(Outputs[FirstChannel]);
+		Result = float4(V, V, V, 1.0f);
+	}
+	else if (NumChannels == 2)
+	{
+		Result = float4(
+			saturate(Outputs[FirstChannel + 0]),
+			saturate(Outputs[FirstChannel + 1]),
+			0.0f,
+			1.0f);
+	}
+	else if (NumChannels == 3)
+	{
+		Result = float4(
+			saturate(Outputs[FirstChannel + 0]),
+			saturate(Outputs[FirstChannel + 1]),
+			saturate(Outputs[FirstChannel + 2]),
+			1.0f);
+	}
+	else if (NumChannels >= 4)
+	{
+		Result = float4(
+			saturate(Outputs[FirstChannel + 0]),
+			saturate(Outputs[FirstChannel + 1]),
+			saturate(Outputs[FirstChannel + 2]),
+			saturate(Outputs[FirstChannel + 3]));
+	}
+
+	OutputTexture[DestOrigin + LocalPos] = Result;
+}

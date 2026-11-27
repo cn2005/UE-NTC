@@ -55,4 +55,7 @@ public:
 
 	/** 内部回调：UNTCTextureSet::EnsureDecoded 解码成功后累计统计。 */
 	static void RecordDecodeTiming(int32 TextureCount, float DecodeMs, float UploadMs);
+
+	/** 查询 libntc.dll 是否已加载（供 NTCVTProducer 模块能力探测，避免耦合私有头）。 */
+	static bool IsLibraryLoaded();
 };
