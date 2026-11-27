@@ -15,7 +15,7 @@ This repository is **not** an official NVIDIA or Epic Games product.
 
 ## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
 
-### 1. Large Environment Scene (898 Assets, 124 Non-VT PBR Texture Sets, Oodle Kraken Level 4)
+### 1. Large Environment Scene (898 Assets, 124 Standard PBR Texture Sets, Oodle Kraken Level 4)
 
 | Configuration | Compressed `.pak` | `libntc.dll` | Net Packaged Content | Delta vs. Standard BCn |
 | :--- | ---: | ---: | ---: | :--- |

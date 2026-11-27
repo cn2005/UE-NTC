@@ -15,7 +15,7 @@
 
 ## 实测数据（Win64 Shipping，UE 5.8.4）
 
-### 1. 大型 PBR 场景（898 资产、124 套常规非 VT 贴图集，Oodle Kraken Level 4）
+### 1. 大型 PBR 场景（898 资产、124 套常规贴图集，Oodle Kraken Level 4）
 
 | 方案 | 压缩 `.pak` | `libntc.dll` | 净内容总包体 | 相对标准 BCn 收益 |
 | :--- | ---: | ---: | ---: | :--- |
