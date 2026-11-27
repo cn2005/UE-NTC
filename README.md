@@ -15,26 +15,29 @@ This repository is **not** an official NVIDIA or Epic Games product.
 
 ## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
 
-### 1. Single 2K 5-Channel Non-VT PBR Set (`MetalPlates013`, 5.0 bpp)
+### 1. Multi-Asset Non-VT Production Scene (`DerelictCorridor` Non-VT, 898 Assets, 124 Sets, Oodle Kraken Level 4)
+
+| Configuration | Compressed `.pak` | `libntc.dll` | Net Packaged Content | Delta vs. Pure BCn |
+| :--- | ---: | ---: | ---: | :--- |
+| Standard Non-VT BCn (`C_Std_NoVT`) | 714.95 MB | 0.00 MB | **714.95 MB** | Baseline |
+| NTC On-Load (`D_Full_NTC`, 124 sets) | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB (-55.6%)** |
+
+### 2. Single 2K 5-Channel Non-VT PBR Set (`MetalPlates013`, 5.0 bpp)
 
 | Metric | Standard BCn (Mip Chain) | NTC On-Load (Source Stripped) | Delta |
 | :--- | ---: | ---: | :--- |
 | Cooked raw assets | 16.03 MB | 2.71 MB | **-83.1%** (5.92×) |
-| Post-pak compressed (Deflate / Oodle) | 10.64 MB | 2.68 MB | **-74.8%** (3.97×) |
-| Fixed runtime DLL overhead | 0 MB | 6.67 MB (`libntc.dll`) | Net positive from ≥ 1 set; recommended ≥ 4–5 sets |
-| Cold-start first decode | — | `2,990 ms` decode / `2.81 ms` upload | Includes independent D3D12 device + first PSO compile |
-| Warm decode (subsequent 2K sets) | — | `25–38 ms` decode / `1–2 ms` upload | Cached per `UNTCTextureSet`; repeat `Apply` is instant |
+| Post-pak compressed (Deflate Optimal) | 10.64 MB | 2.68 MB | **-74.8%** (3.97×) |
+| Fixed runtime DLL overhead | 0.00 MB | 6.67 MB (`libntc.dll`) | Fixed per build |
+| Warm decode (subsequent 2K sets) | — | 25–38 ms decode / 1–2 ms upload | Cached per `UNTCTextureSet` |
+| Cold-start first decode | — | 2,990.07 ms decode / 2.81 ms upload | Includes D3D12 init + first PSO compile |
 
-### 2. Why Non-VT Only? (2×2 Controlled Benchmark on Fab `DerelictCorridor`, 99.4% VT)
+### 3. Virtual Texture & Runtime Constraints
 
-| Group | Configuration | Packaged `.pak` + DLL | First-Frame Load (Post-Warmup) | Peak RAM Δ | Peak VRAM Δ | Verdict |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **A** | Official Standard + VT (311 VT) | 751.34 MB | 733.6 ms | +343 MB | +653 MB | Baseline |
-| **B** | Keep VT + NTC on 2 non-VT masks | **762.38 MB (+1.5%)** | **4,178.6 ms (5.70×)** | +562 MB | +722 MB | **Net regression** — now auto-blocked by Preflight Gate |
-| **C** | Disable VT (Pure BCn) | 714.95 MB (-4.8%) | 898.0 ms | +378 MB | +392 MB | Pure BCn baseline |
-| **D** | Disable VT + Full NTC (124 sets) | **317.75 MB (-57.7%)** | **5,536.1 ms (7.55×)** | **+1,922 MB (5.60×)** | **+1,813 MB (+779 MB spike)** | High disk savings, severe load/memory trade-off |
+- **Virtual Texture exclusion:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's Virtual Texture physical pool. On the stock `DerelictCorridor` scene (99.4% VT), retaining VT and converting only the remaining 2 non-VT single-channel masks yielded net package bloat (+11.04 MB including `libntc.dll`) and 5.70× first-frame load latency.
+- **Runtime trade-offs:** Decoding 40 sets (135 textures) synchronously at spawn in the 124-set non-VT test increased post-warmup first-frame load from 0.90 s to 5.54 s, with transient decode-time memory spikes (+1,922 MB RAM Δ / +1,813 MB VRAM Δ, including a +778.6 MB dual-device spike).
 
-Full methodology, CSV data, and engineering pitfalls are documented in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
+Full controlled 2×2 methodology and CSV data are documented in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
 
 ---
 

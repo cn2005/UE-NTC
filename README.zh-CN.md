@@ -15,26 +15,29 @@
 
 ## 实测数据（Win64 Shipping，UE 5.8.4）
 
-### 1. 单套 2K 5 通道非 VT PBR（`MetalPlates013`，5.0 bpp）
+### 1. 大体量非 VT 场景（非 VT 版 `DerelictCorridor`，898 资产、124 套 NTC 贴图集，Oodle Kraken Level 4）
+
+| 方案 | 压缩 `.pak` | `libntc.dll` | 净内容总包体 | 相对纯 BCn 收益 |
+| :--- | ---: | ---: | ---: | :--- |
+| 标准非 VT BCn（`C_Std_NoVT`） | 714.95 MB | 0.00 MB | **714.95 MB** | 基线 |
+| NTC On-Load（`D_Full_NTC`，124 套） | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB（-55.6%）** |
+
+### 2. 单套 2K 5 通道非 VT PBR（`MetalPlates013`，5.0 bpp）
 
 | 指标 | Standard BCn（含 Mip 链） | NTC On-Load（剥离源贴图） | 对比 |
 | :--- | ---: | ---: | :--- |
 | Cooked 原始资产 | 16.03 MB | 2.71 MB | **-83.1%**（5.92×） |
-| 打包二次压缩（Deflate / Oodle） | 10.64 MB | 2.68 MB | **-74.8%**（3.97×） |
-| 运行库固定开销 | 0 MB | 6.67 MB（`libntc.dll`） | 超过 1 套净正收益；建议 ≥ 4–5 套起用 |
-| 首次冷启动解码 | — | `2,990 ms` 解码 / `2.81 ms` 上传 | 含独立 D3D12 设备 + 首次 Compute PSO 编译 |
-| 热启动解码（后续 2K 套） | — | `25–38 ms` 解码 / `1–2 ms` 上传 | 按 `UNTCTextureSet` 缓存，重复 `Apply` 瞬时命中 |
+| 打包二次压缩（Deflate Optimal） | 10.64 MB | 2.68 MB | **-74.8%**（3.97×） |
+| 运行库固定开销 | 0.00 MB | 6.67 MB（`libntc.dll`） | 单包固定成本 |
+| 热启动解码（后续 2K 套） | — | 25–38 ms 解码 / 1–2 ms 上传 | 按 `UNTCTextureSet` 缓存 |
+| 首次冷启动解码 | — | 2,990.07 ms 解码 / 2.81 ms 上传 | 含独立 D3D12 设备与首次 PSO 编译 |
 
-### 2. 为什么限定非 VT？（Fab 大场景 `DerelictCorridor` 2×2 对照实测，99.4% VT）
+### 3. Virtual Texture 与运行时限制
 
-| 组别 | 配置 | 压缩 `.pak` + DLL | 预暖后首帧加载 | RAM 峰值增量 | VRAM 峰值增量 | 结论 |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **A** | 原版 Standard + VT（311 VT） | 751.34 MB | 733.6 ms | +343 MB | +653 MB | 官方基线 |
-| **B** | 保留 VT + 仅 2 张非 VT 转 NTC | **762.38 MB（+1.5%）** | **4,178.6 ms（5.70×）** | +562 MB | +722 MB | **全面负优化** — 现已由预检门控自动拦截 |
-| **C** | 关闭 VT（纯 BCn） | 714.95 MB（-4.8%） | 898.0 ms | +378 MB | +392 MB | 纯 BCn 基线 |
-| **D** | 关闭 VT + 全量 NTC（124 套） | **317.75 MB（-57.7%）** | **5,536.1 ms（7.55×）** | **+1,922 MB（5.60×）** | **+1,813 MB（含 +779 MB 毛刺）** | 省包体但加载与瞬时内存代价过高 |
+- **不适用于 VT 主导场景**：On-Load 解码产出 `NeverStream = true` 的常规 `UTexture2D`，无法接入 UE VT 物理页池。在 99.4% 为 VT 的原版 `DerelictCorridor` 实测中，保留 VT 仅转换剩余 2 张非 VT 单通道贴图会导致净包体增加 +11.04 MB（含 6.67 MB 运行库）并引入 5.70× 首帧加载延迟。
+- **运行时权衡**：在 124 套非 VT 场景中，出生点同步解码 40 套（135 张贴图）使预暖后首帧加载耗时由 0.90 s 增至 5.54 s，独立设备解码期间存在瞬时内存与显存峰值（RAM Δ +1,922 MB、VRAM Δ +1,813 MB，含 +778.6 MB 双设备瞬时毛刺）。
 
-完整实验方法与排坑记录见 [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md)。
+完整 2×2 对照方法与原始数据见 [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md)。
 
 ---
 
