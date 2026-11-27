@@ -6,7 +6,7 @@
 
 > **重要定位边界（使用前必读）**
 > - **只省包体，不省显存。** On-Load 在运行时将 `.ntc` 解码为标准 BCn `UTexture2D`（`BC4`/`BC7`），再通过标准 MID 参数赋给材质。
-> - **仅适用于非 VT 贴图占主导、且净省包体覆盖开销的场景。** 我们在 Epic Fab 官方大场景 `DerelictCorridor`（99.4% VT）上做的 [2×2 控制变量实测](docs/NTC-UE-OnLoad-VT-Benchmark.md) 证实：纯插件 On-Load 在 VT 主导场景中会导致包体膨胀与加载恶化。
+> - **仅适用于非 VT 贴图占主导、且净省包体覆盖开销的场景。** 纯插件 On-Load 不支持 Virtual Texture Streaming；在 VT 主导的工程中仅转换少量非 VT 贴图容易出现包体膨胀与加载恶化。
 > - **内置预检门控（Preflight Gate）：** 批量绑定前自动审计目标文件夹，默认要求**非 VT 像素面积占比 ≥ 50%** 且 **扣除 `libntc.dll`（6.67 MB）后预计净省包体 ≥ 20 MB**，同时自动跳过单/双通道 BC4 与小分辨率贴图，避免出现负优化。
 
 本仓库**不是** NVIDIA 或 Epic Games 官方产品。
@@ -15,14 +15,14 @@
 
 ## 实测数据（Win64 Shipping，UE 5.8.4）
 
-### 1. 大体量非 VT 场景（非 VT 版 `DerelictCorridor`，898 资产、124 套 NTC 贴图集，Oodle Kraken Level 4）
+### 1. 大型 PBR 场景（898 资产、124 套常规非 VT 贴图集，Oodle Kraken Level 4）
 
-| 方案 | 压缩 `.pak` | `libntc.dll` | 净内容总包体 | 相对纯 BCn 收益 |
+| 方案 | 压缩 `.pak` | `libntc.dll` | 净内容总包体 | 相对标准 BCn 收益 |
 | :--- | ---: | ---: | ---: | :--- |
-| 标准非 VT BCn（`C_Std_NoVT`） | 714.95 MB | 0.00 MB | **714.95 MB** | 基线 |
-| NTC On-Load（`D_Full_NTC`，124 套） | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB（-55.6%）** |
+| 标准 BCn | 714.95 MB | 0.00 MB | **714.95 MB** | 基线 |
+| NTC On-Load（124 套） | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB（-55.6%）** |
 
-### 2. 单套 2K 5 通道非 VT PBR（`MetalPlates013`，5.0 bpp）
+### 2. 单套 2K 5 通道 PBR 材质（5.0 bpp）
 
 | 指标 | Standard BCn（含 Mip 链） | NTC On-Load（剥离源贴图） | 对比 |
 | :--- | ---: | ---: | :--- |
@@ -34,10 +34,10 @@
 
 ### 3. Virtual Texture 与运行时限制
 
-- **不适用于 VT 主导场景**：On-Load 解码产出 `NeverStream = true` 的常规 `UTexture2D`，无法接入 UE VT 物理页池。在 99.4% 为 VT 的原版 `DerelictCorridor` 实测中，保留 VT 仅转换剩余 2 张非 VT 单通道贴图会导致净包体增加 +11.04 MB（含 6.67 MB 运行库）并引入 5.70× 首帧加载延迟。
-- **运行时权衡**：在 124 套非 VT 场景中，出生点同步解码 40 套（135 张贴图）使预暖后首帧加载耗时由 0.90 s 增至 5.54 s，独立设备解码期间存在瞬时内存与显存峰值（RAM Δ +1,922 MB、VRAM Δ +1,813 MB，含 +778.6 MB 双设备瞬时毛刺）。
+- **不支持 Virtual Texture**：On-Load 解码产出 `NeverStream = true` 的常规 `UTexture2D`，无法接入 UE VT 物理页池。在 VT 主导场景中仅转换少量残留非 VT 贴图，可能因 `libntc.dll`（6.67 MB）固定开销与单通道 BC4 膨胀产生包体负优化及首次 PSO 编译延迟；内置预检门控会默认拦截此类目录。
+- **运行时权衡**：在 124 套场景测试中，出生点同步解码 40 套（135 张贴图）使预暖后首帧加载耗时由 0.90 s 增至 5.54 s，独立设备解码期间存在瞬时内存与显存峰值（RAM Δ +1,922 MB、VRAM Δ +1,813 MB，含 +778.6 MB 双设备瞬时毛刺）。
 
-完整 2×2 对照方法与原始数据见 [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md)。
+完整对照方法与原始数据见 [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md)。
 
 ---
 

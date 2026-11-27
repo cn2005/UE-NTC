@@ -6,7 +6,7 @@ An **On-Load** Unreal Engine 5.8 plugin integrating [NVIDIA RTX Neural Texture C
 
 > **Important Scope Notice (Read First)**
 > - **Reduces packaged build size only — does NOT reduce VRAM.** On-Load decodes `.ntc` payloads to standard BCn `UTexture2D` textures (`BC4`/`BC7`) at runtime and binds them through standard UE Material Instance Dynamic (MID) parameters.
-> - **Strictly for non-VT textures where net savings outweigh overhead.** Our [controlled 2×2 Virtual Texture benchmark](docs/NTC-UE-OnLoad-VT-Benchmark.md) on Epic's Fab `DerelictCorridor` scene (99.4% VT) proved that pure-plugin On-Load produces **net negative results** on VT-dominated scenes.
+> - **Strictly for non-Virtual Texture (non-VT) assets where net savings outweigh overhead.** Virtual Texture Streaming assets are not supported by pure-plugin On-Load; converting only a small fraction of non-VT textures in a VT-dominated project can cause net package bloat and load regression.
 > - **Built-in Preflight Gate:** Before creating any assets, the plugin audits your target folder and blocks conversion unless **non-VT pixel area ratio ≥ 50%** and **estimated net package savings ≥ 20 MB** (after deducting `libntc.dll`'s 6.67 MB footprint), while automatically skipping low-channel/small textures that would inflate under NTC.
 
 This repository is **not** an official NVIDIA or Epic Games product.
@@ -15,14 +15,14 @@ This repository is **not** an official NVIDIA or Epic Games product.
 
 ## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
 
-### 1. Multi-Asset Non-VT Production Scene (`DerelictCorridor` Non-VT, 898 Assets, 124 Sets, Oodle Kraken Level 4)
+### 1. Large Environment Scene (898 Assets, 124 Non-VT PBR Texture Sets, Oodle Kraken Level 4)
 
-| Configuration | Compressed `.pak` | `libntc.dll` | Net Packaged Content | Delta vs. Pure BCn |
+| Configuration | Compressed `.pak` | `libntc.dll` | Net Packaged Content | Delta vs. Standard BCn |
 | :--- | ---: | ---: | ---: | :--- |
-| Standard Non-VT BCn (`C_Std_NoVT`) | 714.95 MB | 0.00 MB | **714.95 MB** | Baseline |
-| NTC On-Load (`D_Full_NTC`, 124 sets) | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB (-55.6%)** |
+| Standard BCn | 714.95 MB | 0.00 MB | **714.95 MB** | Baseline |
+| NTC On-Load (124 sets) | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB (-55.6%)** |
 
-### 2. Single 2K 5-Channel Non-VT PBR Set (`MetalPlates013`, 5.0 bpp)
+### 2. Single 2K 5-Channel PBR Material (5.0 bpp)
 
 | Metric | Standard BCn (Mip Chain) | NTC On-Load (Source Stripped) | Delta |
 | :--- | ---: | ---: | :--- |
@@ -34,10 +34,10 @@ This repository is **not** an official NVIDIA or Epic Games product.
 
 ### 3. Virtual Texture & Runtime Constraints
 
-- **Virtual Texture exclusion:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's Virtual Texture physical pool. On the stock `DerelictCorridor` scene (99.4% VT), retaining VT and converting only the remaining 2 non-VT single-channel masks yielded net package bloat (+11.04 MB including `libntc.dll`) and 5.70× first-frame load latency.
-- **Runtime trade-offs:** Decoding 40 sets (135 textures) synchronously at spawn in the 124-set non-VT test increased post-warmup first-frame load from 0.90 s to 5.54 s, with transient decode-time memory spikes (+1,922 MB RAM Δ / +1,813 MB VRAM Δ, including a +778.6 MB dual-device spike).
+- **Virtual Texture exclusion:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's Virtual Texture physical pool. In VT-dominated projects, converting only a small number of remaining non-VT textures can increase net build size (due to `libntc.dll`'s 6.67 MB footprint and single-channel BC4 expansion) and add initial PSO compile latency; the built-in Preflight Gate blocks such folders by default.
+- **Runtime trade-offs:** Decoding 40 sets (135 textures) synchronously on level load in the 124-set test increased post-warmup first-frame load from 0.90 s to 5.54 s, with transient decode-time memory spikes (+1,922 MB RAM Δ / +1,813 MB VRAM Δ, including a +778.6 MB dual-device spike).
 
-Full controlled 2×2 methodology and CSV data are documented in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
+Detailed benchmark methodology and reproduction logs are available in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
 
 ---
 
