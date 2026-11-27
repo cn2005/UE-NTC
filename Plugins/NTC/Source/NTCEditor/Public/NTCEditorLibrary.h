@@ -6,6 +6,88 @@
 
 class UNTCTextureSet;
 
+/** 文件夹 NTC On-Load 预检结论。 */
+UENUM(BlueprintType)
+enum class ENTCPreflightVerdict : uint8
+{
+	/** 满足非 VT 占比与净省包体门槛，推荐使用 NTC On-Load。 */
+	Recommended,
+	/** 刚过盈亏平衡门槛但余量偏薄，建议人工复核加载耗时权衡。 */
+	Marginal,
+	/** 未达到优化生效门槛（VT 占比过高、净省为负/不足或无可压贴图集），默认拦截。 */
+	Blocked
+};
+
+/** 文件夹 NTC On-Load 适用性与盈亏平衡预检报告。 */
+USTRUCT(BlueprintType)
+struct NTCEDITOR_API FNTCPreflightReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	FString FolderPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	ENTCPreflightVerdict Verdict = ENTCPreflightVerdict::Blocked;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	FString VerdictReason;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 TotalMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 EligibleMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 EligibleTextureSets = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 SkippedAllVTMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 SkippedLowBenefitMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 SkippedOverBudgetMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 SkippedOtherMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 VTTextureCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 NonVTTextureCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	int32 EligibleNonVTTextureCount = 0;
+
+	/** 非 VT 贴图像素面积占总贴图像素面积的比例（0..1）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float NonVTPixelRatio = 0.0f;
+
+	/** 符合条件的唯一非 VT 源贴图估算打包体积（BCn Mip 链 + Oodle/Deflate，MB）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float EstimatedBcnMB = 0.0f;
+
+	/** 对应唯一 NTC 贴图集的估算打包体积（MB）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float EstimatedNtcMB = 0.0f;
+
+	/** libntc.dll 固定运行库开销（MB）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float RuntimeOverheadMB = 6.67f;
+
+	/** 扣除运行库开销后的预计净省包体（MB）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float EstimatedNetSavingsMB = 0.0f;
+
+	/** 净省包体占原 BCn 估算打包体积的百分比。 */
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|Preflight")
+	float EstimatedSavingsPercent = 0.0f;
+};
+
 /**
  * 编辑器自动化与批处理入口（供 Python / Editor Utility Blueprint 调用）。
  */
@@ -19,16 +101,38 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
 	static bool CompressTextureSetSync(UNTCTextureSet* TextureSet, FString& OutError);
 
-	/** 无弹窗为文件夹内所有材质批量建立 NTC 绑定与贴图集。 */
+	/**
+	 * 只读预检：扫描目标文件夹内所有材质与贴图，计算非 VT 占比与扣除 libntc.dll 后的预计净省包体。
+	 * 不创建或修改任何资产。
+	 */
 	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
-	static void BindFolder(const FString& FolderPath, bool bShowDialog = false, bool bAutoQueueCompress = false);
+	static FNTCPreflightReport AnalyzeFolder(const FString& FolderPath, bool bShowDialog = false);
+
+	/**
+	 * 为文件夹内符合条件的非 VT 材质批量建立 NTC 绑定与贴图集。
+	 * 默认执行预检门控：未达标时中止并返回 false；设置 bIgnorePreflightGate = true 可显式强制执行。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
+	static bool BindFolder(
+		const FString& FolderPath,
+		bool bShowDialog = false,
+		bool bAutoQueueCompress = false,
+		bool bIgnorePreflightGate = false);
 
 	/**
 	 * 整关自动绑定：遍历 World 中所有 Actor 的所有 MeshComponent 材质槽，
 	 * 匹配已有 UNTCMaterialBinding 后将槽位替换为无源贴图引用的 ParentMaterial，
 	 * 并自动挂载 UNTCMaterialBindingComponent（支持多槽位与多组件）。
+	 * BindingFolderFilter 非空时仅使用该路径前缀下的 UNTCMaterialBinding，避免多组资产串台。
 	 * 返回成功绑定的材质槽总数。
 	 */
 	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
-	static int32 BindLevelActors(UWorld* World);
+	static int32 BindLevelActors(UWorld* World, const FString& BindingFolderFilter = TEXT(""));
+
+	/**
+	 * 替换指定目录下所有 StaticMesh 默认材质槽中匹配 UNTCMaterialBinding 的原 MI 为剥离版 ParentMaterial，
+	 * 断开 StaticMesh 资产对源贴图的 Cook 硬引用。返回替换的槽位数。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
+	static int32 ReplaceStaticMeshMaterialsWithNTC(const FString& FolderPath, const FString& BindingFolderFilter = TEXT(""));
 };

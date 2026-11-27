@@ -3,6 +3,7 @@
 #include "NTCDeveloperSettings.h"
 #include "NTCEditorBridge.h"
 #include "NTCLog.h"
+#include "NTCMaterialBinding.h"
 #include "NTCTextureSet.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
@@ -52,13 +53,48 @@ private:
 
 		FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
 		IAssetRegistry& Registry = AssetRegistryModule.Get();
-		FARFilter Filter;
-		Filter.ClassPaths.Add(UNTCTextureSet::StaticClass()->GetClassPathName());
-		Filter.bRecursiveClasses = true;
-		TArray<FAssetData> Assets;
-		Registry.GetAssets(Filter, Assets);
 
-		for (const FAssetData& Asset : Assets)
+		// 收集所有 NTC 贴图集与已被 NTC 绑定替代的原材质包名，用于在剥离前保护共享贴图。
+		FARFilter SetFilter;
+		SetFilter.ClassPaths.Add(UNTCTextureSet::StaticClass()->GetClassPathName());
+		SetFilter.bRecursiveClasses = true;
+		TArray<FAssetData> TextureSetAssets;
+		Registry.GetAssets(SetFilter, TextureSetAssets);
+
+		TSet<FName> AllowedReferencers;
+		for (const FAssetData& Asset : TextureSetAssets)
+		{
+			AllowedReferencers.Add(Asset.PackageName);
+		}
+
+		FARFilter BindingFilter;
+		BindingFilter.ClassPaths.Add(UNTCMaterialBinding::StaticClass()->GetClassPathName());
+		BindingFilter.bRecursiveClasses = true;
+		TArray<FAssetData> BindingAssets;
+		Registry.GetAssets(BindingFilter, BindingAssets);
+		for (const FAssetData& BindingAsset : BindingAssets)
+		{
+			AllowedReferencers.Add(BindingAsset.PackageName);
+			FString SourceMatPkg;
+			if (BindingAsset.GetTagValue(FName(TEXT("NTC.SourceMaterial")), SourceMatPkg) && !SourceMatPkg.IsEmpty())
+			{
+				AllowedReferencers.Add(FName(*SourceMatPkg));
+			}
+			else if (const UNTCMaterialBinding* LoadedBinding = Cast<UNTCMaterialBinding>(BindingAsset.GetAsset()))
+			{
+				if (!LoadedBinding->SourceMaterial.IsNull())
+				{
+					const FString LoadedPkg = LoadedBinding->SourceMaterial.ToSoftObjectPath().GetLongPackageName();
+					if (!LoadedPkg.IsEmpty())
+					{
+						AllowedReferencers.Add(FName(*LoadedPkg));
+					}
+				}
+			}
+		}
+
+		TSet<FName> MarkedNeverCook;
+		for (const FAssetData& Asset : TextureSetAssets)
 		{
 			TArray<FName> Referencers;
 			Registry.GetReferencers(Asset.PackageName, Referencers);
@@ -76,8 +112,43 @@ private:
 			Sources.ParseIntoArray(Packages, TEXT(","), true);
 			for (const FString& PackageName : Packages)
 			{
+				if (!PackageName.StartsWith(TEXT("/Game/")))
+				{
+					continue;
+				}
+				const FName SourcePkgName(*PackageName);
+				if (MarkedNeverCook.Contains(SourcePkgName))
+				{
+					continue;
+				}
+
+				// 共享引用保护：若该源贴图还被 NTC 体系之外的资产（未转 NTC 的材质/UI/Decal/主材质默认节点）引用，
+				// 则拒绝标 NeverCook，避免破坏无关资产的 Cook。
+				TArray<FName> SourceReferencers;
+				Registry.GetReferencers(SourcePkgName, SourceReferencers);
+				TArray<FString> ConflictingRefs;
+				for (const FName RefPkg : SourceReferencers)
+				{
+					if (RefPkg == SourcePkgName || AllowedReferencers.Contains(RefPkg))
+					{
+						continue;
+					}
+					ConflictingRefs.Add(RefPkg.ToString());
+				}
+				if (ConflictingRefs.Num() > 0)
+				{
+					UE_LOG(LogNTC, Warning,
+						TEXT("Mode=OnLoad Asset=%s API=None Phase=Cook kept shared source texture %s (still referenced by %d non-NTC asset(s), e.g. %s)"),
+						*Asset.AssetName.ToString(),
+						*PackageName,
+						ConflictingRefs.Num(),
+						*ConflictingRefs[0]);
+					continue;
+				}
+
+				MarkedNeverCook.Add(SourcePkgName);
 				UE::Cook::FPackageCookRule Rule;
-				Rule.PackageName = FName(*PackageName);
+				Rule.PackageName = SourcePkgName;
 				Rule.CookRule = UE::Cook::EPackageCookRule::NeverCook;
 				Rule.InstigatorName = TEXT("NTC");
 				Rules.Add(Rule);

@@ -64,6 +64,10 @@ public:
 	UPROPERTY(VisibleAnywhere, Transient, BlueprintReadOnly, Category = "NTC")
 	TObjectPtr<UMaterialInstanceDynamic> MaterialInstance;
 
+#if WITH_EDITOR
+	virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
+#endif
+
 	UFUNCTION(BlueprintCallable, Category = "NTC")
 	bool EnsureDecoded();
 

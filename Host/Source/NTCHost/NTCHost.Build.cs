@@ -16,5 +16,10 @@ public class NTCHost : ModuleRules
 			"InputCore",
 			"NTC"
 		});
+
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PublicSystemLibraries.Add("dxgi.lib");
+		}
 	}
 }

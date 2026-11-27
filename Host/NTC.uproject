@@ -1,8 +1,8 @@
 {
 	"FileVersion": 3,
-	"EngineAssociation": "{C1BFA0F4-41C4-48FF-5DA1-58A5044EE705}",
+	"EngineAssociation": "5.8",
 	"Category": "",
-	"Description": "NTC plugin host project.",
+	"Description": "NTC On-Load plugin host and comparison project.",
 	"Modules": [
 		{
 			"Name": "NTCHost",
@@ -17,14 +17,6 @@
 			"SupportedTargetPlatforms": [
 				"Win64"
 			]
-		},
-		{
-			"Name": "MCPClientToolset",
-			"Enabled": true
-		},
-		{
-			"Name": "ModelContextProtocol",
-			"Enabled": true
 		},
 		{
 			"Name": "PythonScriptPlugin",

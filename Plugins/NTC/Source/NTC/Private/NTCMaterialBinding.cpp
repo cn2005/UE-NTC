@@ -5,9 +5,11 @@
 #include "NTCTextureSet.h"
 
 #include "Components/MeshComponent.h"
+#include "Engine/Texture2D.h"
 #include "GameFramework/Actor.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Materials/MaterialInterface.h"
+#include "UObject/AssetRegistryTagsContext.h"
 
 namespace
 {
@@ -125,6 +127,21 @@ bool UNTCMaterialBinding::ApplyToMaterial()
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=DX12 Phase=Apply parameters=%d"), *GetName(), Applied);
 	return true;
 }
+
+#if WITH_EDITOR
+void UNTCMaterialBinding::GetAssetRegistryTags(FAssetRegistryTagsContext Context) const
+{
+	Super::GetAssetRegistryTags(Context);
+	if (!SourceMaterial.IsNull())
+	{
+		const FString SourcePkg = SourceMaterial.ToSoftObjectPath().GetLongPackageName();
+		if (!SourcePkg.IsEmpty())
+		{
+			Context.AddTag(UObject::FAssetRegistryTag(TEXT("NTC.SourceMaterial"), SourcePkg, UObject::FAssetRegistryTag::TT_Hidden));
+		}
+	}
+}
+#endif
 
 void UNTCMaterialBindingComponent::BeginPlay()
 {

@@ -1,48 +1,29 @@
-# Plugins/NTC — On-Load
+# Plugins/NTC — On-Load Plugin for UE 5.8
 
-本目录是 [Spec §6.1](../../docs/NTC-UE-Spec.md) 的 `Plugins/NTC`。v1 只做 On-Load：省的是包体，解出来是普通 BCn，材质仍是标准采样，不省显存。
+Standalone Unreal Engine 5.8 plugin (`NTC` Runtime + `NTCEditor` Editor) for **non-Virtual Texture (non-VT)** NVIDIA RTX Neural Texture Compression (On-Load mode).
 
-[Spec v0.3](../../docs/NTC-UE-Spec.md) 已正式拍板 v1 全部决策（D1–D6）：
+**Key contract:** On-Load compresses packaged build size only — decoded textures are standard BCn (`BC4`/`BC7`) `UTexture2D` assets and **do not reduce VRAM**.
 
-| 决策 | 已拍板方案 |
-| --- | --- |
-| D1 DX12 | 插件自己建 D3D12 设备（A1），不走 UE RHI |
-| D3 BulkData | `.ntc` 字节存在 `UNTCTextureSet` 的 `FByteBulkData` 里 |
-| D5 零引擎改动 | v1 纯插件闭环，不改引擎业务源码 |
-| D6 拒绝非 OnLoad | `OnSample` / `Mixed` 在 UI 中隐藏（`UMETA(Hidden)`），调用 `EnsureDecoded` / `ApplyToMaterial` 打 `LogNTC` 错误并拒绝，不静默回退 |
+## Architecture
 
-## 两层对象
+- **`UNTCTextureSet` (L0):** Holds source texture slots (editor-only), target bpp, training steps, semantic mapping, reuse signature, and the embedded `.ntc` payload (`FByteBulkData`). `EnsureDecoded()` decodes once on an independent D3D12 device (preferring `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` via `IDXGIFactory6`) and caches transient BCn `UTexture2D` objects.
+- **`UNTCMaterialBinding` & `UNTCMaterialBindingComponent` (L1):** Non-destructive consumer that binds decoded textures into a standard `UMaterialInstanceDynamic` via `SetTextureParameterValueByInfo` (supporting global, layered, and custom-named parameters). `OnSample` / `Mixed` are hidden in UI and explicitly rejected in v0.2.
+- **`NTCEditor`:**
+  - **Preflight Analyzer & Breakeven Gate:** Content Browser right-click → *Analyze Folder for NTC (Preflight)* / *Create NTC Bindings for Folder*. Enforces configurable non-VT pixel ratio (`MinNonVTPixelRatio = 0.50`), net package savings after `libntc.dll` (`MinNetSavingsMB = 20.0`), anti-inflation guards (`MinChannelsPerSet = 3`, `MinTextureDimension = 512`, per-set `.ntc < BCn`), and clean skipping of >16-channel materials.
+  - **CUDA Training Queue:** Background-thread training sliced in 100-step chunks to avoid Windows TDR, with reuse-signature deduplication and post-compression inflation warnings.
+  - **Cook Stripping with Shared-Texture Protection:** `bStripSourceTexturesWhenCooking` (default `false` in *Project Settings → Plugins → NTC*) marks unshared NTC source textures as `NeverCook`, while automatically preserving any source texture still referenced by non-NTC assets.
 
-`UNTCTextureSet` 是一套通道：源图、bpp、训练步数、语义、签名，加上那份 `.ntc`。`EnsureDecoded` 第一次成功后把 BCn 留在临时 `UTexture2D` 上，同一份 set 不再解。失败不占这个缓存。
+## SDK Setup (Required for Real Compression & Decode)
 
-`UNTCMaterialBinding` 是消费者。`Mode = OnLoad` 时 `ApplyToMaterial` 把解出来的图写进 MID 参数。默认参数名是 `BaseColor`、`Normal`、`Roughness`、`Metallic`、`AO`、`Emissive`。槽上的 `ParameterName` 和绑定上的 remap 可以盖掉默认名。
+Target SDK: `NVIDIA-RTX/RTXNTC` **`v0.10.1-beta`** (headers from `RTXNTC-Library` commit `a8dca62`). Binaries and headers are excluded by the NVIDIA RTX SDKs License.
 
-不新建材质类，不改 BasePass、材质编译器或全局 shader。
+Use the helper script after downloading the official NVIDIA files:
 
-## 编辑器
-
-改槽位后等 0.8 秒再训，连续改只训一次。`Compress` 立刻训，`CancelCompress` 在当前 100 步结束后停。签名没变且已有 payload 就跳过。签名只含布局、bpp、步数、LibNTC 版本、每个槽的键、路径和源尺寸，不含像素哈希。
-
-内容浏览器里对文件夹右键，「为文件夹建立 NTC 绑定」。子文件夹一起算。参数名对得上 `BaseColor`、`Normal`、`Roughness`、`Metallic`、`AO`、`Emissive` 的材质会得到一个绑定；贴图组合已经有贴图集的，直接沿用。新贴图集排成一队训练，不并行读进内存。生成的资产在该文件夹的 `NTC` 目录下，命令结束时还没保存。
-
-训练在后台线程。进度写回贴图集是回到游戏线程做的。没有 CUDA 或没放 SDK 时，训练返回错误，编辑器不崩。
-
-Cook 开关 `bStripSourceTexturesWhenCooking` 默认关，在 Project Settings → Plugins → NTC。打开后，只把「资产登记里有引用、并且标签 `NTC.SourcePackages` 列出」的源包标成 `NeverCook`。不按扩展名删图。
-
-## 目录
-
-```text
-Plugins/NTC/
-├─ NTC.uplugin
-├─ Source/
-│  ├─ NTC/                 # Runtime：贴图集、绑定、子系统、DX12 解码
-│  └─ NTCEditor/           # 训练、工厂、Cook 钩子
-└─ ThirdParty/LibNTC/      # SDK 放这里，二进制不入库
+```powershell
+.\Scripts\SetupLibNTC.ps1 -SdkZipOrDir <path-to-RTXNTC_windows_x64_v0.10.1b.zip> -HeadersDir <path-to-RTXNTC-Library>
 ```
 
-## SDK
-
-当前锁定 `NVIDIA-RTX/RTXNTC` **`v0.10.1-beta`**（头文件取自 `RTXNTC-Library` commit `a8dca62`）。二进制与头文件按 NVIDIA 许可不入库；没放 SDK 时自动回退 `NTC_WITH_LIBNTC=0`，插件仍可编译加载，解码和训练返回「SDK 不在」。放齐下面三样后（刷新 `NTC.Build.cs` 时间戳触发 UBT 重建 makefile）才会以 `NTC_WITH_LIBNTC=1` 链接：
+Expected layout after setup:
 
 ```text
 Plugins/NTC/ThirdParty/LibNTC/
@@ -51,16 +32,10 @@ Plugins/NTC/ThirdParty/LibNTC/
 └─ bin/Win64/libntc.dll
 ```
 
-`libntc.dll` 延迟加载：Editor 下从模块目录加载，Shipping（Monolithic）下从 `FPlatformProcess::BaseDir()` 同目录加载。`v0.10.1-beta` 的 `libntc.dll` 已静态打入 CUDA Runtime，不再需要单独带 `cudart64_12.dll`。解码用独立 D3D12 设备，不需要 CUDA。
+Without the SDK, `NTC.Build.cs` compiles cleanly with `NTC_WITH_LIBNTC=0`; compress/decode calls fail gracefully with clear `LogNTC` errors.
 
-完整的 SDK 组装（含 `dumpbin` + `lib` 生成 `libntc.lib`）、Cook 剥离与 Shipping 实测见 [docs/NTC-UE-OnLoad-Build.md](../../docs/NTC-UE-OnLoad-Build.md)。
+## Standalone Build Verification
 
-## 宿主
-
-插件留在仓库根的 `Plugins/NTC`。宿主是 `Host/NTC.uproject`，`AdditionalPluginDirectories` 指回 `../Plugins`。`Host/Source/*.Target.cs` 里不要 `ExtraModuleNames.Add("NTC")`。
-
-编译：
-
-```text
-Engine\Build\BatchFiles\Build.bat NTCEditor Win64 Development -Project=Host\NTC.uproject -WaitMutex
+```powershell
+<UE5.8>\Engine\Build\BatchFiles\RunUAT.bat BuildPlugin -Plugin=<Path>\Plugins\NTC\NTC.uplugin -Package=<OutDir> -TargetPlatforms=Win64 -Rocket
 ```

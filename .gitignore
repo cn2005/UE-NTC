@@ -43,10 +43,14 @@ Plugins/NTC/ThirdParty/LibNTC/**/*.pdb
 Plugins/NTC/ThirdParty/LibNTC/**/*.zip
 Plugins/NTC/ThirdParty/LibNTC/**/*.7z
 
-# 本地独立引擎源码树与打包输出
+# 本地独立引擎源码树、打包输出与外部下载的大型官方测试场景（不入库）
 /UnrealEngine/
 Host/Packaged_*/
 Host/Build/Windows/FileOpenOrder/
+Host/Content/DerelictCorridor/
+Host/Content/DerelictCorridor_NoVT/
+Host/Content/__ExternalActors__/
+Host/Content/__ExternalObjects__/
 
 # 本机构建目录（若在仓库根直接编译）
 /build/

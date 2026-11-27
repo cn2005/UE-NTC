@@ -17,7 +17,7 @@ sponsored or endorsed by either company.
 ## NVIDIA RTX Neural Texture Compression
 
 运行期解码与编辑器压缩调用 [NVIDIA RTX NTC SDK](https://github.com/NVIDIA-RTX/RTXNTC) 中的
-**LibNTC**（Godot 时期对齐 v0.10.0 BETA；UE 插件落地时钉死具体 tag）。
+**LibNTC**（当前锁定 **`v0.10.1-beta`**，`RTXNTC-Library` 头文件 commit `a8dca62`）。
 LibNTC 与 `.ntc` 文件格式受 **NVIDIA RTX SDKs License** 约束，**不受 MIT 覆盖**。
 
 你必须自行获取 SDK、接受 NVIDIA 条款，并在把 `libntc.dll` 等 SDK 二进制作为应用组成部分再分发时，

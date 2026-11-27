@@ -1,93 +1,166 @@
-# NTC for Unreal Engine（ue-ntc）
+# NTC for Unreal Engine (`ue-ntc`)
 
-把 [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC)（LibNTC）接到 **Unreal Engine 5.8 源码构建**上。
+**English** | [简体中文](README.zh-CN.md)
 
-> **仓库状态：v1 On-Load 已闭环（UE 5.8.4 源码编辑器 + Win64 Shipping）。** 本仓库由原 Godot 4.7 GDExtension（`godot-ntc` 0.1.x）迁来，
-> Godot 依赖已全部移除。当前已完成 LibNTC `v0.10.1-beta` 接入、Editor CUDA 训练与批量文件夹绑定、DX12 独立设备 On-Load 解码、Cook 源贴图剥离以及 Win64 Shipping 打包验证；下一步为 v2 On-Sample（改引擎源码）。
+An **On-Load** Unreal Engine 5.8 plugin integrating [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC) (`LibNTC v0.10.1-beta`) for **non-Virtual Texture (non-VT) PBR texture sets**, with built-in **preflight breakeven gating** and **shared-texture Cook protection**.
 
-## 三种模式（实现接触面不同）
+> **Important Scope Notice (Read First)**
+> - **Reduces packaged build size only — does NOT reduce VRAM.** On-Load decodes `.ntc` payloads to standard BCn `UTexture2D` textures (`BC4`/`BC7`) at runtime and binds them through standard UE Material Instance Dynamic (MID) parameters.
+> - **Strictly for non-VT textures where net savings outweigh overhead.** Our [controlled 2×2 Virtual Texture benchmark](docs/NTC-UE-OnLoad-VT-Benchmark.md) on Epic's Fab `DerelictCorridor` scene (99.4% VT) proved that pure-plugin On-Load produces **net negative results** on VT-dominated scenes.
+> - **Built-in Preflight Gate:** Before creating any assets, the plugin audits your target folder and blocks conversion unless **non-VT pixel area ratio ≥ 50%** and **estimated net package savings ≥ 20 MB** (after deducting `libntc.dll`'s 6.67 MB footprint), while automatically skipping low-channel/small textures that would inflate under NTC.
 
-| 模式 | 运行时行为 | 接触面 | 版本 |
-| --- | --- | --- | --- |
-| **On-Load** | `.ntc` → GPU 解压 → BCn → 标准材质采样 | **仅插件** | **v1（已完成）** |
-| **On-Sample** | latent + MLP 在像素着色器内推理（建议 + STF） | **改引擎源码** | **v2（下一步）** |
-| **Mixed** | 按策略在前两者间选择 / 切换 | 策略层 | 未来 |
+This repository is **not** an official NVIDIA or Epic Games product.
 
-**省的是包体，不是显存。** On-Load 解码完就是普通 BCn 贴图，显存开销与 BCn 相同。
+---
 
-### v1 On-Load 实测摘要（单套 2K 5 通道 PBR `MetalPlates013`，5.00 bpp）
+## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
 
-| 指标 | Standard（BCn 含 Mip 链） | NTC On-Load（剥离源贴图） | 备注 |
-| --- | --- | --- | --- |
-| Cooked 原始资产 | 16.03 MB | 2.71 MB | 省 83.1%（5.92×） |
-| Deflate Optimal 二次压缩 | 10.64 MB | 2.68 MB | 省 74.8%（3.97×） |
-| 运行库固定开销 | 0 MB | 6.67 MB（`libntc.dll`） | 超过 1 套 2K 材质即净省包体 |
-| 首次解码耗时（含冷启动） | — | `decode_ms = 2990.07 ms` / `upload_ms = 2.81 ms` | 含独立 DX12 设备 + PSO 首次创建；后续 Apply 命中缓存 |
+### 1. Single 2K 5-Channel Non-VT PBR Set (`MetalPlates013`, 5.0 bpp)
 
-详细编译、Cook、Shipping 与实测记录见 [docs/NTC-UE-OnLoad-Build.md](docs/NTC-UE-OnLoad-Build.md)。
+| Metric | Standard BCn (Mip Chain) | NTC On-Load (Source Stripped) | Delta |
+| :--- | ---: | ---: | :--- |
+| Cooked raw assets | 16.03 MB | 2.71 MB | **-83.1%** (5.92×) |
+| Post-pak compressed (Deflate / Oodle) | 10.64 MB | 2.68 MB | **-74.8%** (3.97×) |
+| Fixed runtime DLL overhead | 0 MB | 6.67 MB (`libntc.dll`) | Net positive from ≥ 1 set; recommended ≥ 4–5 sets |
+| Cold-start first decode | — | `2,990 ms` decode / `2.81 ms` upload | Includes independent D3D12 device + first PSO compile |
+| Warm decode (subsequent 2K sets) | — | `25–38 ms` decode / `1–2 ms` upload | Cached per `UNTCTextureSet`; repeat `Apply` is instant |
 
-本仓库**不是** NVIDIA 或 Epic 官方产品。
+### 2. Why Non-VT Only? (2×2 Controlled Benchmark on Fab `DerelictCorridor`, 99.4% VT)
 
-## 仓库结构
+| Group | Configuration | Packaged `.pak` + DLL | First-Frame Load (Post-Warmup) | Peak RAM Δ | Peak VRAM Δ | Verdict |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **A** | Official Standard + VT (311 VT) | 751.34 MB | 733.6 ms | +343 MB | +653 MB | Baseline |
+| **B** | Keep VT + NTC on 2 non-VT masks | **762.38 MB (+1.5%)** | **4,178.6 ms (5.70×)** | +562 MB | +722 MB | **Net regression** — now auto-blocked by Preflight Gate |
+| **C** | Disable VT (Pure BCn) | 714.95 MB (-4.8%) | 898.0 ms | +378 MB | +392 MB | Pure BCn baseline |
+| **D** | Disable VT + Full NTC (124 sets) | **317.75 MB (-57.7%)** | **5,536.1 ms (7.55×)** | **+1,922 MB (5.60×)** | **+1,813 MB (+779 MB spike)** | High disk savings, severe load/memory trade-off |
+
+Full methodology, CSV data, and engineering pitfalls are documented in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
+
+---
+
+## Features
+
+- **Zero Engine Source Modifications:** Pure plugin (`NTC` Runtime + `NTCEditor` Editor), verified standalone with `RunUAT BuildPlugin` on UE 5.8 (Editor + Game Development + Game Shipping).
+- **Preflight & Breakeven Gate (`Analyze Folder for NTC`):**
+  - Deduplicates textures across materials, measures non-VT pixel area ratio, estimates post-Oodle BCn size vs `.ntc` size, and subtracts `libntc.dll` (6.67 MB).
+  - Anti-inflation guards automatically skip single/dual-channel BC4 sets (`MinChannelsPerSet = 3`), small textures (`MinTextureDimension = 512`), and any set whose estimated `.ntc` ≥ packaged BCn.
+  - Rejects materials exceeding LibNTC's 16-channel limit cleanly instead of silently dropping slots.
+  - All thresholds are configurable under **Project Settings → Plugins → NTC**.
+- **Non-Destructive Material Workflow:** Keeps your existing `UMaterial` / Material Instances untouched; generates stripped `MI_*_NTC` parents that preserve all scalar, vector, static-switch, and auxiliary non-NTC texture overrides while severing hard Cook references to compressed source maps.
+- **Broad Material Compatibility:** Supports standard PBR (`BaseColor`, `Normal`, `Roughness`, `Metallic`, `AO`, `Emissive`), packed `ORM`/`ARM`/`MRAO` (`LinearRGB`/`LinearRGBA`), arbitrary custom parameter names (inferred from compression/sRGB), and Layered Material / Material Function parameters (`SetTextureParameterValueByInfo`).
+- **Safe Cook Stripping with Shared-Texture Protection:** `bStripSourceTexturesWhenCooking` (off by default) marks only referenced NTC source textures as `NeverCook`, and automatically **protects** any source texture still referenced by non-NTC materials, UI widgets, decals, or master material defaults.
+- **High-Performance DX12 Decode + Editor CUDA Compression:** Independent D3D12 device prefers `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` via `IDXGIFactory6`; delay-loaded `libntc.dll` fails cleanly if absent without crashing the editor.
+
+---
+
+## Requirements
+
+| Component | Requirement |
+| :--- | :--- |
+| **Unreal Engine** | **UE 5.8** (Launcher binary or source build), Windows x86_64 (`Win64`) |
+| **NVIDIA RTX NTC SDK** | **`v0.10.1-beta`** (`RTXNTC_windows_x64_v0.10.1b.zip` + headers from `RTXNTC-Library@a8dca62`); must be downloaded separately under NVIDIA's license |
+| **Hardware (Editor Training)** | NVIDIA GPU with CUDA support (`libntc.dll` v0.10.1-beta statically bundles CUDA runtime; no separate `cudart64_12.dll` needed) |
+| **Hardware (Runtime Decode)** | Direct3D 12 GPU (validated on NVIDIA Windows 11 x64; standard DX12 Compute path with Cooperative Vectors disabled for public driver compatibility) |
+| **Build Tools** | Visual Studio 2022/2026 C++ x64 toolset (`dumpbin.exe` & `lib.exe` for import library generation) |
+
+---
+
+## 5-Minute Quick Start
+
+### 1. Install the Plugin
+Copy `Plugins/NTC` (or extract the GitHub Release archive) into your project's `Plugins/NTC/` folder.
+
+### 2. Assemble NVIDIA LibNTC SDK (One Command)
+Because the **NVIDIA RTX SDKs License** prohibits redistributing SDK headers or binaries in this repo, download them from [NVIDIA-RTX/RTXNTC](https://github.com/NVIDIA-RTX/RTXNTC) (`v0.10.1-beta` release ZIP + `RTXNTC-Library` submodule headers at commit `a8dca62`), then run:
+
+```powershell
+.\Scripts\SetupLibNTC.ps1 `
+    -SdkZipOrDir "D:\Downloads\RTXNTC_windows_x64_v0.10.1b.zip" `
+    -HeadersDir  "D:\Src\RTXNTC-Library"
+```
+
+The script copies `libntc.dll` and headers, generates `libntc.lib` from DLL exports, and touches `NTC.Build.cs` so UBT automatically switches to `NTC_WITH_LIBNTC=1`. Without the SDK, the plugin still compiles and loads cleanly (`NTC_WITH_LIBNTC=0`) and returns clear errors on compress/decode calls.
+
+### 3. Run Preflight Analysis
+In the Content Browser, right-click a material folder under `/Game/` → **NTC → Analyze Folder for NTC (Preflight)**.
+Check the report:
+- `RECOMMENDED` / `MARGINAL`: non-VT ratio and net savings pass the breakeven gate.
+- `BLOCKED`: VT dominates, or net savings don't justify runtime overhead — keep standard UE textures/VT for this folder.
+
+### 4. Create Bindings, Train, and Hook Up Your Level
+1. Right-click the folder → **NTC → Create NTC Bindings for Folder** (deduplicates identical texture combinations, generates `TS_*` / `NB_*` / stripped `MI_*_NTC` under `<Folder>/NTC/`, and queues background CUDA compression).
+2. Save the generated assets once training completes.
+3. Attach bindings to your level / static meshes via Python or Editor Utility Blueprint:
+   ```python
+   import unreal
+   world = unreal.EditorLevelLibrary.get_editor_world()
+   unreal.NTCEditorLibrary.bind_level_actors(world, "/Game/YourFolder/NTC")
+   unreal.NTCEditorLibrary.replace_static_mesh_materials_with_ntc("/Game/YourFolder", "/Game/YourFolder/NTC")
+   ```
+4. (Optional) Call `UNTCSubsystem::WarmupDevice` on your loading screen to initialize the DX12 decode device ahead of gameplay.
+
+### 5. Enable Cook Stripping & Package
+Open **Project Settings → Plugins → NTC**, enable **Strip Source Textures When Cooking**, and package for `Win64`. Check `LogNTC` in the Cook log to verify stripped textures (`Phase=Cook NeverCook`) and any protected shared textures (`kept shared source texture`).
+
+---
+
+## Project Settings (`Project Settings → Plugins → NTC`)
+
+| Setting | Default | Purpose |
+| :--- | :---: | :--- |
+| `bStripSourceTexturesWhenCooking` | `false` | Marks unshared NTC source textures as `NeverCook` during packaging |
+| `bEnablePreflightGate` | `true` | Blocks `BindFolder` if preflight verdict is `Blocked` |
+| `MinNonVTPixelRatio` | `0.50` | Minimum non-VT texture pixel area ratio (0.0–1.0) |
+| `MinNetSavingsMB` | `20.0` | Minimum estimated net savings (MB) after `libntc.dll` overhead |
+| `RuntimeOverheadMB` | `6.67` | Fixed packaged footprint of `libntc.dll` |
+| `MinChannelsPerSet` | `3` | Skips 1–2 channel BC4 sets that typically inflate at 5 bpp |
+| `MinTextureDimension` | `512` | Skips small textures (`max(W, H) < 512`) |
+| `DefaultBitsPerPixel` | `5.0` | Target bpp for estimation and newly created `UNTCTextureSet` assets |
+| `EstimatedBcnPackagedRatio` | `0.66` | Empirical post-pak compression ratio for BCn mip chains |
+
+---
+
+## Known Limitations & Trade-Offs
+
+- **Not for Virtual Textures:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's VT physical pool.
+- **No VRAM Savings (Temporary Decode Spike):** Decoded textures reside in VRAM as standard BCn mip chains; because decode runs on an independent D3D12 device with CPU readback, expect a transient VRAM/RAM spike during decode.
+- **First-Decode Cold-Start Stall (~3 s):** First decode triggers LibNTC Compute PSO compilation on the game thread. Best suited for loading-screen transitions or scenes with concentrated non-VT textures where build size is the primary bottleneck.
+- **16-Channel Limit per Set:** Enforced by LibNTC (`NTC_MAX_CHANNELS = 16`); materials exceeding 16 non-VT channels are cleanly skipped and reported.
+- **Win64 Only:** Linux, macOS, mobile, and consoles are not supported in v0.2.0.
+
+---
+
+## Repository Layout
 
 ```text
 /
-├─ README.md              本文件
-├─ LICENSE                MIT（本仓库自带代码与文档）
-├─ NOTICE.md              第三方声明（NVIDIA SDK 许可、非官方声明）
-├─ LICENSES/              第三方许可证原文
-├─ docs/                  规格与计划
-│  ├─ NTC-UE-Spec.md          技术规格（产品定义、L0–L3 分层、API 表面、开放决策）
-│  ├─ NTC-UE-Migration-Plan.md 迁移计划（三模式、Phase 0–6、验收清单）
-│  └─ NTC-UE-Module-Reuse.md  模块复用评估（旧代码保留/删除判定与行为契约迁移）
-├─ Host/
-│  └─ NTC.uproject        宿主工程（含最小主模块 NTCHost 与对比关卡，插件目录指向 ../Plugins）
-├─ Plugins/
-│  └─ NTC/                UE 插件（v1 On-Load Runtime + Editor；ThirdParty/LibNTC 二进制与头文件按许可不入库）
-└─ reference/             从 Godot 实现抢救的引擎无关核心（移植参考，不参与 UE 构建）
+├─ Plugins/NTC/          Standalone UE 5.8 plugin (NTC Runtime + NTCEditor + ThirdParty/LibNTC placeholder)
+├─ Host/                 Minimal UE 5.8 comparison project (L_Compare_NTC vs L_Compare_Standard + telemetry HUD)
+├─ Scripts/
+│  ├─ SetupLibNTC.ps1    One-command NVIDIA LibNTC SDK assembler (DLL + headers + import .lib)
+│  └─ PackPluginRelease.ps1  Builds a clean, license-compliant plugin-only ZIP for GitHub Releases
+├─ docs/                 Technical spec, build logs, and 2×2 VT benchmark report (Chinese)
+├─ reference/            Archived engine-agnostic core from the legacy Godot 0.1.1 implementation (reference only)
+├─ LICENSE               MIT License (repository code & docs)
+├─ NOTICE.md             Third-party notices (NVIDIA RTX SDKs License, Unreal Engine EULA)
+└─ LICENSES/             Full third-party license text
 ```
 
-## 模块复用结论（摘要）
+---
 
-旧 `src/` 共 7 个原生源文件，只有 3 个（1 720 行）值得留，其余全部删除：
+## Documentation
 
-| 旧模块 | 结论 | 原因 |
-| --- | --- | --- |
-| `ntc_compress` | **直接复用** | 零引擎引用，只依赖 LibNTC + std；CUDA 训练链路可原样搬进 UE 插件 |
-| `ntc_decode` | **移植复用** | LibNTC 解压 / BCn 块压缩逻辑保留；仅 2 处引擎类型边界与图形提交层需按 DX12 重写 |
-| `ntc_vk` | **保留（Vulkan 后端）** | 零引擎引用；On-Load 钉 DX12 时降为参考，仍是 Phase 4 同设备解码的起点 |
-| `ntc_material` / `ntc_texture_set` / `ntc_runtime` / `register_types` | **删除** | 绑死 Godot `StandardMaterial3D` / `Resource` / `Object` 单例与 GDExtension 注册；行为契约已迁到文档 |
-| `demo/`、`tools/`、`media/`、`icon.png`、`CMakeLists.txt`、Godot 文档 | **删除** | Godot 工程、资产、构建期与发布期专属 |
+- [Plugin Internals & Module Guide](Plugins/NTC/README.md)
+- [2×2 Virtual Texture Benchmark & Engineering Conclusions (ZH)](docs/NTC-UE-OnLoad-VT-Benchmark.md)
+- [On-Load Design Decisions & Scope (ZH)](docs/NTC-UE-OnLoad.md)
+- [Build, Cook, Shipping & Robustness Test Log (ZH)](docs/NTC-UE-OnLoad-Build.md)
+- [Overall Technical Spec v0.3 (ZH)](docs/NTC-UE-Spec.md)
+- [Future Research: On-Sample / VT Page Producer Spec (ZH, out of scope for v0.2)](docs/NTC-UE-OnSample-Spec.md)
 
-完整判定、风向与必须继承的行为契约（通道打包、mip 规则、复用签名、线程与 TDR、语义回退键、Cook 剥离）
-见 [docs/NTC-UE-Module-Reuse.md](docs/NTC-UE-Module-Reuse.md)。
+---
 
-被删内容仍可从 Git 历史取回：`git ls-tree -r --name-only 59c6a0b`。
+## License
 
-## 依赖
-
-| 项 | 版本 / 要求 |
-| --- | --- |
-| 引擎 | Unreal Engine **5.8.4**，Epic GitHub 源码构建（Launcher 预编译版做不了 v2 On-Sample） |
-| NTC SDK | `NVIDIA-RTX/RTXNTC` **`v0.10.1-beta`**（头文件取自 `RTXNTC-Library` commit `a8dca62`）；需接受 NVIDIA 许可 |
-| 平台 | Windows x86_64 + NVIDIA GPU；Editor 压缩另需 CUDA（`libntc.dll` 已内置 CUDA Runtime，不再需要单独带 `cudart64_12.dll`） |
-| 图形 API | On-Load 已拍板 D3D12 独立设备；On-Sample 走引擎 RHI |
-
-## 从哪读起
-
-| 想了解 | 读 |
-| --- | --- |
-| 产品定义、模式边界、API 表面、已拍板决策（v0.3） | [docs/NTC-UE-Spec.md](docs/NTC-UE-Spec.md) |
-| 阶段划分、人日、验收清单、风险 | [docs/NTC-UE-Migration-Plan.md](docs/NTC-UE-Migration-Plan.md) |
-| 旧代码怎么处置、哪些规则必须继承 | [docs/NTC-UE-Module-Reuse.md](docs/NTC-UE-Module-Reuse.md) |
-| On-Load 已拍板的产品形态 | [docs/NTC-UE-OnLoad.md](docs/NTC-UE-OnLoad.md) |
-| On-Load 编译、Cook、Shipping 与实测数据 | [docs/NTC-UE-OnLoad-Build.md](docs/NTC-UE-OnLoad-Build.md) |
-| UE 5.8.4 源码构建 bring-up 实录 | [docs/UE58-Bringup.md](docs/UE58-Bringup.md) |
-| 插件目录与模块边界 | [Plugins/NTC/README.md](Plugins/NTC/README.md) |
-
-## 许可
-
-- 本仓库自带的 C++ 与文档：[MIT](LICENSE)，Copyright (c) 2026 cn2005。
-- **LibNTC 与 `.ntc` 格式：[NVIDIA RTX SDKs License](LICENSES/NVIDIA-RTX-SDKs.txt)**，不是 MIT。
-  只能作为应用的一部分分发 `libntc.dll`，不能作为独立 SDK 再发布；需自行获取 SDK 并接受 NVIDIA 条款。
-- 引擎侧改动遵从 Epic EULA 的分发范围（详见 [NOTICE.md](NOTICE.md)）。
+- Repository C++ source, scripts, and documentation: **[MIT License](LICENSE)**, Copyright (c) 2026 cn2005.
+- **NVIDIA LibNTC & `.ntc` format:** Governed by the **[NVIDIA RTX SDKs License](LICENSES/NVIDIA-RTX-SDKs.txt)** — **NOT MIT**. You must obtain the SDK directly from NVIDIA and comply with its redistribution terms (you may not redistribute `libntc.dll` as a standalone SDK).
+- **Unreal Engine integration:** Subject to the Epic Games Unreal Engine EULA. See [NOTICE.md](NOTICE.md) for full details.

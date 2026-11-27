@@ -36,7 +36,7 @@ bool ntc_decode_file(const uint8_t*, size_t, NtcDecodeResult&, std::string& OutE
 
 #include "Windows/AllowWindowsPlatformTypes.h"
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include "Windows/HideWindowsPlatformTypes.h"
 
 #include "Templates/RefCounting.h"
@@ -133,33 +133,62 @@ public:
 
 bool FNtcDx12::Init(std::string& Error)
 {
-	TRefCountPtr<IDXGIFactory1> Factory;
-	HRESULT Hr = CreateDXGIFactory1(IID_PPV_ARGS(Factory.GetInitReference()));
 	char HrBuffer[64];
-	if (FAILED(Hr))
+	TRefCountPtr<IDXGIAdapter1> Adapter;
+
+	// 优先通过 IDXGIFactory6 申请高性能独显，避免双 GPU（核显+独显）设备误选集显执行 DX12 解码。
+	TRefCountPtr<IDXGIFactory6> Factory6;
+	if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(Factory6.GetInitReference()))))
 	{
-		Error = std::string("CreateDXGIFactory1 failed ") + HrText(Hr, HrBuffer, sizeof(HrBuffer));
-		return false;
+		for (UINT Index = 0;; ++Index)
+		{
+			TRefCountPtr<IDXGIAdapter1> Candidate;
+			if (Factory6->EnumAdapterByGpuPreference(Index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(Candidate.GetInitReference())) == DXGI_ERROR_NOT_FOUND)
+			{
+				break;
+			}
+			DXGI_ADAPTER_DESC1 Desc{};
+			Candidate->GetDesc1(&Desc);
+			if (Desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+			{
+				continue;
+			}
+			if (SUCCEEDED(D3D12CreateDevice(Candidate, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(Device.GetInitReference()))))
+			{
+				Adapter = Candidate;
+				break;
+			}
+		}
 	}
 
-	TRefCountPtr<IDXGIAdapter1> Adapter;
-	for (UINT Index = 0;; ++Index)
+	HRESULT Hr = S_OK;
+	if (!Device)
 	{
-		TRefCountPtr<IDXGIAdapter1> Candidate;
-		if (Factory->EnumAdapters1(Index, Candidate.GetInitReference()) == DXGI_ERROR_NOT_FOUND)
+		TRefCountPtr<IDXGIFactory1> Factory;
+		Hr = CreateDXGIFactory1(IID_PPV_ARGS(Factory.GetInitReference()));
+		if (FAILED(Hr))
 		{
-			break;
+			Error = std::string("CreateDXGIFactory1 failed ") + HrText(Hr, HrBuffer, sizeof(HrBuffer));
+			return false;
 		}
-		DXGI_ADAPTER_DESC1 Desc{};
-		Candidate->GetDesc1(&Desc);
-		if (Desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+		for (UINT Index = 0;; ++Index)
 		{
-			continue;
-		}
-		if (SUCCEEDED(D3D12CreateDevice(Candidate, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(Device.GetInitReference()))))
-		{
-			Adapter = Candidate;
-			break;
+			TRefCountPtr<IDXGIAdapter1> Candidate;
+			if (Factory->EnumAdapters1(Index, Candidate.GetInitReference()) == DXGI_ERROR_NOT_FOUND)
+			{
+				break;
+			}
+			DXGI_ADAPTER_DESC1 Desc{};
+			Candidate->GetDesc1(&Desc);
+			if (Desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+			{
+				continue;
+			}
+			if (SUCCEEDED(D3D12CreateDevice(Candidate, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(Device.GetInitReference()))))
+			{
+				Adapter = Candidate;
+				break;
+			}
 		}
 	}
 	if (!Device)

@@ -1,6 +1,7 @@
 #include "NTCCompressJob.h"
 
 #include "NTCCompress.h"
+#include "NTCDeveloperSettings.h"
 #include "NTCLog.h"
 #include "NTCSemantic.h"
 #include "NTCTextureSet.h"
@@ -11,6 +12,7 @@
 #include "HAL/CriticalSection.h"
 #include "ImageCore.h"
 #include "Misc/ScopeLock.h"
+#include "TextureResource.h"
 
 namespace
 {
@@ -353,6 +355,49 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 	return true;
 }
 
+void WarnIfPayloadInflated(const UNTCTextureSet* Set, const int64 PayloadBytes)
+{
+	if (!Set || PayloadBytes <= 0)
+	{
+		return;
+	}
+	const UNTCDeveloperSettings* Settings = GetDefault<UNTCDeveloperSettings>();
+	const double PackagedRatio = Settings ? static_cast<double>(Settings->EstimatedBcnPackagedRatio) : 0.66;
+	TSet<const UTexture2D*> Seen;
+	double EstBcnBytes = 0.0;
+	for (const FNTCChannelSlot& Slot : Set->Channels)
+	{
+		if (!Slot.Source || Seen.Contains(Slot.Source))
+		{
+			continue;
+		}
+		Seen.Add(Slot.Source);
+		const int32 W = AlignDim(Slot.Source->Source.GetSizeX());
+		const int32 H = AlignDim(Slot.Source->Source.GetSizeY());
+		double Bpp = (Slot.Semantic == ENTCChannelSemantic::Normal || Slot.Semantic == ENTCChannelSemantic::LinearRGBA) ? 8.0 : 4.0;
+		if (const FTexturePlatformData* PlatformData = Slot.Source->GetPlatformData())
+		{
+			if (PlatformData->PixelFormat == PF_DXT5 || PlatformData->PixelFormat == PF_BC5 || PlatformData->PixelFormat == PF_BC6H || PlatformData->PixelFormat == PF_BC7)
+			{
+				Bpp = 8.0;
+			}
+			else if (PlatformData->PixelFormat == PF_DXT1 || PlatformData->PixelFormat == PF_BC4)
+			{
+				Bpp = 4.0;
+			}
+		}
+		EstBcnBytes += static_cast<double>(W) * static_cast<double>(H) * (4.0 / 3.0) * (Bpp / 8.0) * PackagedRatio;
+	}
+	if (EstBcnBytes > 0.0 && static_cast<double>(PayloadBytes) >= EstBcnBytes)
+	{
+		UE_LOG(LogNTC, Warning,
+			TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress payload (%.2f MB) is not smaller than estimated packaged BCn (%.2f MB); consider excluding this set or lowering BitsPerPixel."),
+			*Set->GetName(),
+			static_cast<double>(PayloadBytes) / (1024.0 * 1024.0),
+			EstBcnBytes / (1024.0 * 1024.0));
+	}
+}
+
 void StartCompress(UNTCTextureSet* TextureSet)
 {
 	FNTCCompressRequest Request;
@@ -427,6 +472,7 @@ void StartCompress(UNTCTextureSet* TextureSet)
 				Set->SetCompressedPayload(Bytes, Signature, ActualBpp);
 				Set->MarkPackageDirty();
 				UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"), *Set->GetName(), Bytes.Num(), ActualBpp);
+				WarnIfPayloadInflated(Set, Bytes.Num());
 			}
 			PumpQueue();
 		});
@@ -545,6 +591,7 @@ bool NTCEditor_CompressSync(UNTCTextureSet* TextureSet, FString& OutError)
 	TextureSet->MarkPackageDirty();
 	UE_LOG(LogNTC, Display, TEXT("Mode=OnLoad Asset=%s API=CUDA Phase=Compress saved %d bytes, actual bpp %.3f"),
 		*TextureSet->GetName(), Bytes.Num(), ActualBpp);
+	WarnIfPayloadInflated(TextureSet, Bytes.Num());
 	OutError.Reset();
 	return true;
 }
