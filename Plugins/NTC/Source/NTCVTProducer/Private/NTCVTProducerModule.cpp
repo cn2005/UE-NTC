@@ -29,6 +29,12 @@ TAutoConsoleVariable<int32> CVarNTCVTLatentCacheMB(
 	256,
 	TEXT("GPU memory budget (MB) for resident NTC Latent grids in Plan A VT Producer."),
 	ECVF_Default);
+
+TAutoConsoleVariable<int32> CVarNTCVTUseBlockCompression(
+	TEXT("r.NTC.VT.UseBlockCompression"),
+	1,
+	TEXT("Use GPU BC7/BC5/BC4 block compression for VT physical pool (1=BCn, 0=Uncompressed BGRA8 baseline)."),
+	ECVF_Default);
 }
 
 void FNTCVTProducerModule::StartupModule()
@@ -64,6 +70,11 @@ int32 FNTCVTProducerModule::GetMaxPagesPerFrame()
 int32 FNTCVTProducerModule::GetLatentCacheBudgetMB()
 {
 	return FMath::Max(16, CVarNTCVTLatentCacheMB.GetValueOnAnyThread());
+}
+
+bool FNTCVTProducerModule::UseBlockCompression()
+{
+	return CVarNTCVTUseBlockCompression.GetValueOnAnyThread() != 0;
 }
 
 IMPLEMENT_MODULE(FNTCVTProducerModule, NTCVTProducer)

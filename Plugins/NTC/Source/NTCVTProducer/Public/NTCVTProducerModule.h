@@ -21,4 +21,7 @@ public:
 
 	/** 读取 Latent 缓存预算上限（MB）r.NTC.VT.LatentCacheMB。 */
 	static int32 GetLatentCacheBudgetMB();
+
+	/** 读取是否启用 GPU BCn 块压缩入池 r.NTC.VT.UseBlockCompression（1=BC7/BC5/BC4，0=未压缩 BGRA8 基准）。 */
+	static bool UseBlockCompression();
 };

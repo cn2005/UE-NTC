@@ -1,14 +1,25 @@
 // Copyright (c) 2026 cn2005. MIT. See LICENSE.
-// 方案 A（PA2）：UE FGlobalShader 封装 LibNTC Inference.hlsli（DP4a INT8 MLP），
-// 按单页（TileSize + 2 * BorderSize）执行缺页推理并直写 VT 物理池槽位。
+// 方案 A（M1 多层共享推理）：UE FGlobalShader 封装 LibNTC Inference.hlsli（DP4a INT8 MLP），
+// 单次 Dispatch 对单页（TileSize + 2 * BorderSize）仅执行 1 次 MLP 推理，同时输出最多 8 个 PBR 图层。
 
 #include "/Engine/Public/Platform.ush"
 #include "/Plugin/NTCVT/LibNTC/Inference.ush"
 
+#define NTC_VT_MAX_LAYERS 8
+
 Texture2DArray LatentTexture;
 SamplerState LatentSampler;
 ByteAddressBuffer WeightsBuffer;
-RWTexture2D<float4> OutputTexture;
+
+// 最多 8 个并行输出图层（启用 BCn 时指向 136x136 瞬态 RDG 纹理；禁用 BCn 时直写物理池槽位）。
+RWTexture2D<float4> OutputLayer0;
+RWTexture2D<float4> OutputLayer1;
+RWTexture2D<float4> OutputLayer2;
+RWTexture2D<float4> OutputLayer3;
+RWTexture2D<float4> OutputLayer4;
+RWTexture2D<float4> OutputLayer5;
+RWTexture2D<float4> OutputLayer6;
+RWTexture2D<float4> OutputLayer7;
 
 // NtcTextureSetConstants 展平参数（与 InferenceConstants.h 布局一致）
 int4 ColorMips[NTC_MAX_MIPS];
@@ -24,13 +35,14 @@ uint ChannelColorSpaces;
 // 单页调度参数
 int2 PageOrigin;
 int2 PageSize;
-int2 DestOrigin;
 int TileSize;
 int MipLevel;
-int FirstChannel;
-int NumChannels;
 int WrapBorder;
-int ConvertToLinear;
+
+// 每层打包描述：x=FirstChannel, y=NumChannels, z=ConvertToLinear(0/1), w=Enabled(0/1)
+int4 LayerChannelDesc[NTC_VT_MAX_LAYERS];
+// 每层写入起点（写瞬态纹理时为 (0,0)，直写未压缩物理池时为 DestOrigin）
+int4 LayerDestOrigin[NTC_VT_MAX_LAYERS];
 
 int ResolveBorderCoord(int Coord, int Extent, int bWrap)
 {
@@ -44,6 +56,45 @@ int ResolveBorderCoord(int Coord, int Extent, int bWrap)
 		return Mod < 0 ? (Mod + Extent) : Mod;
 	}
 	return clamp(Coord, 0, Extent - 1);
+}
+
+float4 PackLayerChannels(NtcTextureSetConstants Desc, float RawOutputs[NTC_MLP_OUTPUT_CHANNELS], int4 LayerDesc)
+{
+	const int FirstCh = LayerDesc.x;
+	const int NumCh = LayerDesc.y;
+	const bool bConvertToLinear = (LayerDesc.z != 0);
+
+	float C0 = RawOutputs[FirstCh + 0];
+	float C1 = (NumCh >= 2) ? RawOutputs[FirstCh + 1] : C0;
+	float C2 = (NumCh >= 3) ? RawOutputs[FirstCh + 2] : ((NumCh == 1) ? C0 : 0.0f);
+	float C3 = (NumCh >= 4) ? RawOutputs[FirstCh + 3] : 1.0f;
+
+	if (bConvertToLinear)
+	{
+		C0 = NtcConvertChannelToLinearColorSpace(Desc, FirstCh + 0, C0);
+		if (NumCh >= 2) { C1 = NtcConvertChannelToLinearColorSpace(Desc, FirstCh + 1, C1); } else { C1 = C0; }
+		if (NumCh >= 3) { C2 = NtcConvertChannelToLinearColorSpace(Desc, FirstCh + 2, C2); } else if (NumCh == 1) { C2 = C0; }
+		if (NumCh >= 4) { C3 = NtcConvertChannelToLinearColorSpace(Desc, FirstCh + 3, C3); }
+	}
+
+	if (NumCh == 1)
+	{
+		const float V = saturate(C0);
+		return float4(V, V, V, 1.0f);
+	}
+	if (NumCh == 2)
+	{
+		// 2 通道法线（XY）：BC5 仅编码 RG；同时按切线空间单位法线重建 Z，保证 M0 未压缩 BGRA8 基准也能正确显示。
+		const float NX = saturate(C0) * 2.0f - 1.0f;
+		const float NY = saturate(C1) * 2.0f - 1.0f;
+		const float NZ = sqrt(saturate(1.0f - NX * NX - NY * NY));
+		return float4(saturate(C0), saturate(C1), NZ * 0.5f + 0.5f, 1.0f);
+	}
+	if (NumCh == 3)
+	{
+		return float4(saturate(C0), saturate(C1), saturate(C2), 1.0f);
+	}
+	return float4(saturate(C0), saturate(C1), saturate(C2), saturate(C3));
 }
 
 [numthreads(8, 8, 1)]
@@ -83,13 +134,14 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		ResolveBorderCoord(RawTexel.x, MipDims.x, bWrapX),
 		ResolveBorderCoord(RawTexel.y, MipDims.y, bWrapY));
 
-	float Outputs[NTC_MLP_OUTPUT_CHANNELS];
+	float RawOutputs[NTC_MLP_OUTPUT_CHANNELS];
 	[unroll]
 	for (int ch = 0; ch < NTC_MLP_OUTPUT_CHANNELS; ++ch)
 	{
-		Outputs[ch] = 0.0f;
+		RawOutputs[ch] = 0.0f;
 	}
 
+	// 单次 MLP 推理，产出的 16 通道原值按每层独立色彩空间与通道布局分发写入。
 	NtcSampleTextureSet(
 		Desc,
 		LatentTexture,
@@ -98,39 +150,15 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		0u,
 		Texel,
 		ClampedMip,
-		ConvertToLinear != 0,
-		Outputs);
+		false,
+		RawOutputs);
 
-	float4 Result = float4(0.0f, 0.0f, 0.0f, 1.0f);
-	if (NumChannels == 1)
-	{
-		const float V = saturate(Outputs[FirstChannel]);
-		Result = float4(V, V, V, 1.0f);
-	}
-	else if (NumChannels == 2)
-	{
-		Result = float4(
-			saturate(Outputs[FirstChannel + 0]),
-			saturate(Outputs[FirstChannel + 1]),
-			0.0f,
-			1.0f);
-	}
-	else if (NumChannels == 3)
-	{
-		Result = float4(
-			saturate(Outputs[FirstChannel + 0]),
-			saturate(Outputs[FirstChannel + 1]),
-			saturate(Outputs[FirstChannel + 2]),
-			1.0f);
-	}
-	else if (NumChannels >= 4)
-	{
-		Result = float4(
-			saturate(Outputs[FirstChannel + 0]),
-			saturate(Outputs[FirstChannel + 1]),
-			saturate(Outputs[FirstChannel + 2]),
-			saturate(Outputs[FirstChannel + 3]));
-	}
-
-	OutputTexture[DestOrigin + LocalPos] = Result;
+	if (LayerChannelDesc[0].w != 0) { OutputLayer0[LayerDestOrigin[0].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[0]); }
+	if (LayerChannelDesc[1].w != 0) { OutputLayer1[LayerDestOrigin[1].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[1]); }
+	if (LayerChannelDesc[2].w != 0) { OutputLayer2[LayerDestOrigin[2].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[2]); }
+	if (LayerChannelDesc[3].w != 0) { OutputLayer3[LayerDestOrigin[3].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[3]); }
+	if (LayerChannelDesc[4].w != 0) { OutputLayer4[LayerDestOrigin[4].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[4]); }
+	if (LayerChannelDesc[5].w != 0) { OutputLayer5[LayerDestOrigin[5].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[5]); }
+	if (LayerChannelDesc[6].w != 0) { OutputLayer6[LayerDestOrigin[6].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[6]); }
+	if (LayerChannelDesc[7].w != 0) { OutputLayer7[LayerDestOrigin[7].xy + LocalPos] = PackLayerChannels(Desc, RawOutputs, LayerChannelDesc[7]); }
 }
