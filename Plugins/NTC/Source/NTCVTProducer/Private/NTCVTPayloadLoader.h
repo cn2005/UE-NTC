@@ -54,6 +54,8 @@ struct FNTCVTParsedPayload
 	int32 LatentHeight = 0;
 	int32 LatentMipLevels = 1;
 	int32 LatentArraySize = 1;
+	/** 本次初始解压的起始 Latent Mip（0 表示全量解压；>0 表示仅粗层常驻）。 */
+	int32 InitialResidentStartMip = 0;
 
 	FNTCVTShaderConstants Constants;
 	TArray<uint8> WeightsBytes;
@@ -62,9 +64,21 @@ struct FNTCVTParsedPayload
 };
 
 /**
- * 纯 CPU（GraphicsAPI::None + DisableCudaDevice）解析 .ntc 载荷，提取：
- * - NtcTextureSetConstants（供 FNTCPageDecompressCS）
- * - INT8 MLP Weights 字节
- * - BGRA4 Latent Texture2DArray 各级 Mip/Slice 像素
+ * 纯 CPU（GraphicsAPI::None + DisableCudaDevice）解析 .ntc 载荷：
+ * - 提取 NtcTextureSetConstants、INT8 MLP Weights 与槽位元数据；
+ * - MaxCoarseMipsToDecompress == 0 表示全量解压；> 0 表示仅解压最粗的 N 级 Latent（单次解析，零重复打开）。
  */
-bool NTCVTLoadPayloadForGPU(const TArray<uint8>& PayloadBytes, FNTCVTParsedPayload& OutPayload, FString& OutError);
+bool NTCVTLoadPayloadForGPU(
+	const TArray<uint8>& PayloadBytes,
+	FNTCVTParsedPayload& OutPayload,
+	FString& OutError,
+	int32 MaxCoarseMipsToDecompress = 0);
+
+/**
+ * 线程安全纯 CPU 按需解压单个 neuralMip 的全部 ArrayLayer（供后台线程池调用，绝不触碰 RHI）。
+ */
+bool NTCVTDecompressLatentMip(
+	const TArray<uint8>& PayloadBytes,
+	int32 TargetLatentMip,
+	TArray<FNTCVTLatentSlice>& OutSlices,
+	FString& OutError);

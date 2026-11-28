@@ -4,6 +4,8 @@
 #include "Misc/AutomationTest.h"
 #include "NTCPageDecompressShader.h"
 #include "NTCTextureSet.h"
+#include "NTCVTPayloadLoader.h"
+#include "NTCVTProducerModule.h"
 #include "NTCVirtualTextureLayer.h"
 #include "PixelFormat.h"
 #include "RHI.h"
@@ -15,7 +17,7 @@
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNTCVTD3D12SmokeTest,
-	"NTC.VT.Smoke.D3D12MultiLayerAndBCn",
+	"NTC.VT.Smoke.D3D12MultiLayerBCnAndLazyLRU",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
 bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
@@ -46,15 +48,21 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Exported UE FCopyCompressCS (BC7) must be valid"), CompressShader.IsValid());
 	}
 
-	// 3. 加载真实 2K 5 通道 PBR .ntc 资产，创建 3 个槽位代理（Slot 0/1/2），验证：
-	//    - 共享同一个 FVirtualTextureProducerHandle（单 Producer，不重复上传 Latent/Weights）
-	//    - P-A2 GetProducerLayerIndex() 分别返回 0, 1, 2
-	//    - 物理池格式走 BCn（非 BGRA8）
+	// 3. 加载真实 2K 5 通道 PBR .ntc 资产，验证按需单 Mip 解压（M2）与 3 槽共享 Producer（M1）。
 	UNTCTextureSet* TextureSet = LoadObject<UNTCTextureSet>(nullptr, TEXT("/Game/TestPBR/NTC/TS_TestPBR.TS_TestPBR"));
 	TestNotNull(TEXT("TS_TestPBR asset must exist in Host/Content"), TextureSet);
 	if (!TextureSet)
 	{
 		return false;
+	}
+
+	{
+		TArray<uint8> RawPayload;
+		TestTrue(TEXT("CopyCompressedPayload succeeds"), TextureSet->CopyCompressedPayload(RawPayload));
+		TArray<FNTCVTLatentSlice> FineMip0Slices;
+		FString DecompressError;
+		TestTrue(TEXT("On-demand NTCVTDecompressLatentMip(0) succeeds"), NTCVTDecompressLatentMip(RawPayload, 0, FineMip0Slices, DecompressError));
+		TestTrue(TEXT("Fine mip 0 produced >= 1 slice"), FineMip0Slices.Num() > 0);
 	}
 
 	TArray<UNTCVirtualTextureLayer*> Layers;
@@ -98,7 +106,16 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Slot 0 and Slot 2 share the same ProducerHandle"), Handles[0] == Handles[2]);
 	}
 
-	// 4. 逐个释放：释放前 2 个后最后一个仍有效，全部释放干净无崩溃。
+	// 验证运行期统计：仅 1 个共享 Producer，且懒加载模式下仅粗 2 级 Mip 初始常驻（显著小于全 8 级）。
+	const FNTCVTRuntimeStats ActiveStats = FNTCVTProducerModule::GetRuntimeStats();
+	TestEqual(TEXT("ActiveProducers == 1 for 3 shared slots"), ActiveStats.ActiveProducers, 1);
+	TestTrue(TEXT("LatentCacheResidentBytes > 0"), ActiveStats.LatentCacheResidentBytes > 0);
+	if (FNTCVTProducerModule::UseLazyLatentStreaming())
+	{
+		TestEqual(TEXT("Lazy mode pins only 2 coarse neural mips initially"), ActiveStats.LatentCacheEntries, 2);
+	}
+
+	// 4. 逐个释放：释放前 2 个后最后一个仍有效，全部释放后 ActiveProducers 与 LatentCache 归零（零泄漏）。
 	Layers[0]->ReleaseResource();
 	Layers[1]->ReleaseResource();
 	FlushRenderingCommands();
@@ -112,6 +129,11 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 
 	Layers[2]->ReleaseResource();
 	FlushRenderingCommands();
+
+	const FNTCVTRuntimeStats AfterReleaseStats = FNTCVTProducerModule::GetRuntimeStats();
+	TestEqual(TEXT("ActiveProducers == 0 after all layers released"), AfterReleaseStats.ActiveProducers, 0);
+	TestEqual(TEXT("LatentCacheResidentBytes == 0 after release"), AfterReleaseStats.LatentCacheResidentBytes, 0ll);
+	TestEqual(TEXT("LatentCacheEntries == 0 after release"), AfterReleaseStats.LatentCacheEntries, 0);
 	return true;
 }
 

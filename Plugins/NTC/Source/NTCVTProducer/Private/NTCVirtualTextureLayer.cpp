@@ -2,13 +2,16 @@
 
 #include "NTCVirtualTextureLayer.h"
 
+#include "Async/Async.h"
 #include "Engine/Texture2D.h"
 #include "EngineModule.h"
 #include "GlobalShader.h"
+#include "HAL/PlatformAtomics.h"
 #include "NTCPageDecompressShader.h"
 #include "NTCSemantic.h"
 #include "NTCSubsystem.h"
 #include "NTCTextureSet.h"
+#include "NTCVTLatentLRUCache.h"
 #include "NTCVTLayerLayout.h"
 #include "NTCVTPageMath.h"
 #include "NTCVTPayloadLoader.h"
@@ -20,6 +23,7 @@
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RendererInterface.h"
+#include "RenderingThread.h"
 #include "TextureResource.h"
 #include "VT/CopyCompressShader.h"
 #include "VT/VirtualTextureBuildSettings.h"
@@ -30,6 +34,7 @@ namespace
 {
 constexpr int32 kMaxNtcColorMips = 16;
 constexpr int32 kBgra4BytesPerPixel = 2;
+constexpr int32 kPinnedCoarseMipCount = 2;
 
 int32 GetNeuralMipForColorMip(const FNTCVTShaderConstants& Constants, uint8 VLevel)
 {
@@ -44,6 +49,50 @@ bool IsSlotNormalSemantic(const FNTCVTTextureSlotMeta& Slot)
 	return NTCTryParseSemantic(Slot.Name, Parsed) && Parsed == ENTCChannelSemantic::Normal;
 }
 
+int64 ComputeLatentMipBytes(int32 BaseLatentW, int32 BaseLatentH, int32 ArraySize, int32 Mip)
+{
+	const int32 W = FMath::Max(BaseLatentW >> FMath::Min(Mip, 30), 1);
+	const int32 H = FMath::Max(BaseLatentH >> FMath::Min(Mip, 30), 1);
+	return static_cast<int64>(W) * static_cast<int64>(H) * static_cast<int64>(FMath::Max(ArraySize, 1)) * kBgra4BytesPerPixel;
+}
+
+void UploadLatentSlicesOnRenderThread(FRHITexture* LatentTexture, const TArray<FNTCVTLatentSlice>& Slices)
+{
+	check(IsInRenderingThread());
+	if (!LatentTexture)
+	{
+		return;
+	}
+	// UE 5.8 中 LockTexture/UnlockTexture 定义在 FRHICommandListImmediate 上，渲染线程可直接获取立即命令列表。
+	FRHICommandListImmediate& ImmCmdList = FRHICommandListImmediate::Get();
+	for (const FNTCVTLatentSlice& Slice : Slices)
+	{
+		const FRHILockTextureArgs LockArgs = FRHILockTextureArgs::Lock2DArray(
+			LatentTexture,
+			static_cast<uint32>(Slice.ArrayLayer),
+			static_cast<uint32>(Slice.MipLevel),
+			RLM_WriteOnly,
+			/*bLockWithinMiptail=*/false);
+		const FRHILockTextureResult LockResult = ImmCmdList.LockTexture(LockArgs);
+		if (LockResult.Data)
+		{
+			const int32 RowBytes = Slice.Width * kBgra4BytesPerPixel;
+			for (int32 Row = 0; Row < Slice.Height; ++Row)
+			{
+				const int64 SrcOffset = static_cast<int64>(Row) * Slice.RowPitch;
+				if (SrcOffset + RowBytes <= Slice.Bytes.Num())
+				{
+					FMemory::Memcpy(
+						static_cast<uint8*>(LockResult.Data) + static_cast<int64>(Row) * LockResult.Stride,
+						Slice.Bytes.GetData() + SrcOffset,
+						RowBytes);
+				}
+			}
+			ImmCmdList.UnlockTexture(LockArgs);
+		}
+	}
+}
+
 struct FNTCVTLayerRuntimeDesc
 {
 	int32 FirstChannel = 0;
@@ -53,8 +102,11 @@ struct FNTCVTLayerRuntimeDesc
 	EPixelFormat PhysicalFormat = PF_BC7;
 };
 
+struct FNTCVTSharedProducerEntry;
+
 struct FNTCVTSharedProducerInitDesc
 {
+	uint64 ProducerId = 0;
 	FVTProducerDescription ProducerDesc;
 	FNTCVTShaderConstants Constants;
 	FShaderResourceViewRHIRef LatentSRV;
@@ -63,6 +115,8 @@ struct FNTCVTSharedProducerInitDesc
 	bool bWrapBorder = true;
 	bool bUseBlockCompression = true;
 	int32 LatentMipCount = 1;
+	int32 InitialResidentStartMip = 0;
+	TWeakPtr<FNTCVTSharedProducerEntry> OwnerEntry;
 };
 
 BEGIN_SHADER_PARAMETER_STRUCT(FNTCVTCopyCompressedTileParameters, )
@@ -71,7 +125,7 @@ BEGIN_SHADER_PARAMETER_STRUCT(FNTCVTCopyCompressedTileParameters, )
 END_SHADER_PARAMETER_STRUCT()
 
 /**
- * 方案 A M1 终结器：
+ * 方案 A M1/M2 终结器：
  * - Pass 1：单次 FNTCPageDecompressCS Dispatch 仅运行 1 次 MLP 推理，同时产出本页全部激活 PBR 图层；
  * - Pass 2：若启用 BCn，复用 UE 内建 FCopyCompressCS + GRHISupportsUAVFormatAliasing 编码并直写 BC7/BC5/BC4 物理池。
  */
@@ -86,7 +140,7 @@ public:
 		uint8 LayerMask = 0;
 	};
 
-	explicit FNTCVirtualTextureFinalizer(const FNTCVTSharedProducerInitDesc& InInit)
+	explicit FNTCVirtualTextureFinalizer(const FNTCVTSharedProducerInitDesc& InInit, TAtomic<uint64>& InPagesProducedCounter)
 		: ProducerDesc(InInit.ProducerDesc)
 		, Constants(InInit.Constants)
 		, LatentSRV(InInit.LatentSRV)
@@ -94,6 +148,7 @@ public:
 		, Layers(InInit.Layers)
 		, bWrapBorder(InInit.bWrapBorder)
 		, bUseBlockCompression(InInit.bUseBlockCompression)
+		, PagesProducedCounter(InPagesProducedCounter)
 	{
 	}
 
@@ -117,7 +172,6 @@ public:
 		FRHISamplerState* LatentSampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Wrap, AM_Clamp>::GetRHI();
 		FRHISamplerState* CompressSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
-		// 1x1 瞬态 Dummy UAV 供未激活图层槽位绑定（避免空 UAV 绑定校验失败）。
 		const FRDGTextureDesc DummyDesc = FRDGTextureDesc::Create2D(
 			FIntPoint(1, 1),
 			PF_R8G8B8A8,
@@ -143,7 +197,6 @@ public:
 			CoordInput.BorderSize = static_cast<int32>(ProducerDesc.TileBorderSize);
 			const FNTCVTPageRect SrcRect = FNTCVTPageMath::ComputePageSourceRect(CoordInput);
 
-			// 为本页准备最多 8 层的 Pass 1 输出目标（BCn 模式写 136x136 瞬态纹理，BGRA8 模式直写物理池）。
 			FRDGTextureRef ScratchTextures[FNTCVTLayerLayout::MaxLayersPerProducer] = {};
 			FRDGTextureUAVRef OutputUAVs[FNTCVTLayerLayout::MaxLayersPerProducer] = {};
 			FIntVector4 LayerChannelDescs[FNTCVTLayerLayout::MaxLayersPerProducer];
@@ -190,7 +243,6 @@ public:
 					LayerDestOrigins[LayerIdx] = FIntVector4(DestOrigin.X, DestOrigin.Y, 0, 0);
 				}
 
-				// 若目标物理池为 sRGB（如 Albedo BC7 sRGB），保持 NTC 存储的 sRGB 编码值写入，由硬件采样时自动解码。
 				const int32 ConvertToLinear = LayerDesc.bSRGB ? 0 : 1;
 				LayerChannelDescs[LayerIdx] = FIntVector4(LayerDesc.FirstChannel, LayerDesc.NumChannels, ConvertToLinear, 1);
 				bAnyLayerEnabled = true;
@@ -251,12 +303,14 @@ public:
 				DecompressParams,
 				DecompressGroups);
 
-			// Pass 2：对启用 BCn 的激活图层，复用 UE 5.8 内建 FCopyCompressCS 编码写入物理池。
+			PagesProducedCounter.IncrementExchange();
+
 			if (!bUseBlockCompression)
 			{
 				continue;
 			}
 
+			// Pass 2：对启用 BCn 的激活图层，复用 UE 5.8 内建 FCopyCompressCS 编码写入物理池。
 			const FIntPoint BlockExtent(SrcRect.Width / 4, SrcRect.Height / 4);
 			const FIntVector CompressGroups = FComputeShaderUtils::GetGroupCount(BlockExtent, FCopyCompressCS::GroupSize);
 
@@ -367,28 +421,110 @@ private:
 	TArray<FNTCVTLayerRuntimeDesc> Layers;
 	bool bWrapBorder = true;
 	bool bUseBlockCompression = true;
+	TAtomic<uint64>& PagesProducedCounter;
 	TArray<FTileEntry> TilesToRender;
 };
 
+class FNTCVirtualTextureProducer;
+
+struct FNTCVTSharedProducerKey
+{
+	TWeakObjectPtr<const UNTCTextureSet> TextureSet;
+	// 将源签名哈希与载荷字节数纳入 Key，确保原位重训/热重载 .ntc 时自动失效旧 GPU Latent/Weights。
+	uint32 PayloadSignatureHash = 0;
+	int64 PayloadSize = 0;
+	uint32 TileSize = 128;
+	uint32 TileBorderSize = 4;
+	bool bWrapBorder = true;
+	bool bUseBlockCompression = true;
+	bool bLazyLatentStreaming = true;
+
+	bool operator==(const FNTCVTSharedProducerKey& Other) const
+	{
+		return TextureSet == Other.TextureSet
+			&& PayloadSignatureHash == Other.PayloadSignatureHash
+			&& PayloadSize == Other.PayloadSize
+			&& TileSize == Other.TileSize
+			&& TileBorderSize == Other.TileBorderSize
+			&& bWrapBorder == Other.bWrapBorder
+			&& bUseBlockCompression == Other.bUseBlockCompression
+			&& bLazyLatentStreaming == Other.bLazyLatentStreaming;
+	}
+	friend uint32 GetTypeHash(const FNTCVTSharedProducerKey& Key)
+	{
+		uint32 Hash = ::GetTypeHash(Key.TextureSet);
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.PayloadSignatureHash));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.PayloadSize));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.TileSize));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.TileBorderSize));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.bWrapBorder));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.bUseBlockCompression));
+		Hash = HashCombine(Hash, ::GetTypeHash(Key.bLazyLatentStreaming));
+		return Hash;
+	}
+};
+
+struct FNTCVTSharedProducerEntry
+{
+	uint64 ProducerId = 0;
+	FVirtualTextureProducerHandle ProducerHandle;
+	FNTCVirtualTextureProducer* ProducerPtr = nullptr;
+	FTextureRHIRef LatentTextureRHI;
+	FShaderResourceViewRHIRef LatentSRV;
+	FBufferRHIRef WeightsBufferRHI;
+	FShaderResourceViewRHIRef WeightsSRV;
+	int32 LatentWidth = 0;
+	int32 LatentHeight = 0;
+	int32 LatentArraySize = 1;
+	int32 LatentMipLevels = 1;
+	int32 PinnedStartMip = 0;
+	/** 按需流送模式下保留压缩态 .ntc 字节，供后台线程池安全只读解压单 Mip（不触碰 UObject）。 */
+	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> CompressedPayload;
+	int32 RefCount = 0;
+};
+
+// 前置声明注册表辅助函数，供 Producer 在 Render Thread 触发异步流送、LRU 记账与全局每帧页预算节流。
+void ScheduleAsyncLatentMipLoad(const TWeakPtr<FNTCVTSharedProducerEntry>& WeakEntry, int32 NeuralMip);
+void TouchLatentCacheOnRenderThread(uint64 ProducerId, int32 NeuralMip, uint64 CurrentFrame);
+bool TryConsumeGlobalPageBudgetOnRenderThread(uint32 CurrentFrame, int32 GlobalMaxPagesPerFrame);
+
 /**
- * 方案 A 多图层共享 VT Producer（实现 IVirtualTexture）。
+ * 方案 A M2 多图层共享 VT Producer（实现 IVirtualTexture）：
+ * - 按 Inference.hlsli:230-233 检查双级 neuralMip / neuralMip+1 驻留状态；
+ * - 未驻留时触发后台线程异步 GDeflate 解压并返回 Pending（绝不阻塞渲染线程）；
+ * - 均驻留时刷新全局 LRU 帧号并执行 r.NTC.VT.MaxPagesPerFrame 帧级节流。
  */
 class FNTCVirtualTextureProducer : public IVirtualTexture
 {
 public:
-	explicit FNTCVirtualTextureProducer(const FNTCVTSharedProducerInitDesc& InInit)
-		: Constants(InInit.Constants)
+	FNTCVirtualTextureProducer(const FNTCVTSharedProducerInitDesc& InInit, TAtomic<uint64>& InPagesProducedCounter)
+		: ProducerId(InInit.ProducerId)
+		, OwnerEntry(InInit.OwnerEntry)
+		, Constants(InInit.Constants)
 		, NumLayers(FMath::Min(InInit.Layers.Num(), FNTCVTLayerLayout::MaxLayersPerProducer))
-		, Finalizer(InInit)
+		, LatentMipCount(FMath::Max(InInit.LatentMipCount, 1))
+		, Finalizer(InInit, InPagesProducedCounter)
 	{
 		RequestGate.Initialize(InInit.ProducerDesc.MaxLevel, FNTCVTProducerModule::GetMaxPagesPerFrame());
-		for (int32 Mip = 0; Mip < InInit.LatentMipCount; ++Mip)
+		for (int32 Mip = InInit.InitialResidentStartMip; Mip < LatentMipCount; ++Mip)
 		{
 			RequestGate.MarkNeuralMipResident(Mip);
 		}
 	}
 
 	virtual ~FNTCVirtualTextureProducer() override = default;
+
+	void OnNeuralMipUploaded(int32 NeuralMip)
+	{
+		check(IsInRenderingThread());
+		RequestGate.MarkNeuralMipResident(NeuralMip);
+	}
+
+	void OnNeuralMipEvicted(int32 NeuralMip)
+	{
+		check(IsInRenderingThread());
+		RequestGate.EvictNeuralMip(NeuralMip);
+	}
 
 	virtual bool IsPageStreamed(uint8 vLevel, uint32 vAddress) const override
 	{
@@ -415,14 +551,57 @@ public:
 			RequestGate.BeginFrame(FNTCVTProducerModule::GetMaxPagesPerFrame());
 		}
 
-		const int32 RequiredNeuralMip = GetNeuralMipForColorMip(Constants, vLevel);
-		if (RequiredNeuralMip < 0)
+		const int32 NeuralMipA = GetNeuralMipForColorMip(Constants, vLevel);
+		if (NeuralMipA < 0 || NeuralMipA >= LatentMipCount)
 		{
 			return FVTRequestPageResult(EVTRequestPageStatus::Invalid, 0u);
 		}
+		// Inference.hlsli:230-233 同时采样 neuralMip 与 neuralMip+1 两级 Latent，需确保两者均已驻留。
+		const int32 NeuralMipB = FMath::Min(NeuralMipA + 1, LatentMipCount - 1);
 
-		bool bShouldScheduleLoad = false;
-		const EVTRequestPageStatus Status = RequestGate.EvaluateRequest(vLevel, RequiredNeuralMip, bShouldScheduleLoad);
+		auto EnsureMipScheduled = [this, vLevel](int32 TargetMip, EVTRequestPageStatus& OutStatus) -> bool
+		{
+			if (RequestGate.IsNeuralMipResident(TargetMip))
+			{
+				return true;
+			}
+			bool bSchedule = false;
+			OutStatus = RequestGate.EvaluateRequest(vLevel, TargetMip, bSchedule);
+			if (bSchedule)
+			{
+				ScheduleAsyncLatentMipLoad(OwnerEntry, TargetMip);
+			}
+			return false;
+		};
+
+		// 若两级均未驻留，一次同时调度两级异步解压，避免额外往返延迟。
+		EVTRequestPageStatus StatusA = EVTRequestPageStatus::Available;
+		EVTRequestPageStatus StatusB = EVTRequestPageStatus::Available;
+		const bool bReadyA = EnsureMipScheduled(NeuralMipA, StatusA);
+		const bool bReadyB = (NeuralMipB == NeuralMipA) ? true : EnsureMipScheduled(NeuralMipB, StatusB);
+		if (!bReadyA)
+		{
+			return FVTRequestPageResult(StatusA, 0u);
+		}
+		if (!bReadyB)
+		{
+			return FVTRequestPageResult(StatusB, 0u);
+		}
+
+		// 两级 Latent 均已驻留：刷新全局 LRU 时间戳，并受全局 + 单 Producer 每帧页预算共同节流。
+		TouchLatentCacheOnRenderThread(ProducerId, NeuralMipA, GFrameNumberRenderThread);
+		if (NeuralMipB != NeuralMipA)
+		{
+			TouchLatentCacheOnRenderThread(ProducerId, NeuralMipB, GFrameNumberRenderThread);
+		}
+
+		if (!TryConsumeGlobalPageBudgetOnRenderThread(GFrameNumberRenderThread, FNTCVTProducerModule::GetMaxPagesPerFrame()))
+		{
+			return FVTRequestPageResult(EVTRequestPageStatus::Saturated, 0u);
+		}
+
+		bool bUnusedSchedule = false;
+		const EVTRequestPageStatus Status = RequestGate.EvaluateRequest(vLevel, NeuralMipA, bUnusedSchedule);
 		return FVTRequestPageResult(Status, 0u);
 	}
 
@@ -464,59 +643,14 @@ public:
 	}
 
 private:
+	uint64 ProducerId = 0;
+	TWeakPtr<FNTCVTSharedProducerEntry> OwnerEntry;
 	FNTCVTShaderConstants Constants;
 	int32 NumLayers = 1;
+	int32 LatentMipCount = 1;
 	FNTCVTPageRequestGate RequestGate;
 	FNTCVirtualTextureFinalizer Finalizer;
 	uint32 LastRequestFrameNumber = MAX_uint32;
-};
-
-/**
- * 共享多图层 Producer 键与引用计数条目（仅在 Render Thread 读写，确保多槽共享同一份 Latent/Weights 与 ProducerHandle）。
- */
-struct FNTCVTSharedProducerKey
-{
-	TWeakObjectPtr<const UNTCTextureSet> TextureSet;
-	// 将源签名哈希与载荷字节数纳入 Key，确保原位重训/热重载 .ntc 时自动失效旧 GPU Latent/Weights。
-	uint32 PayloadSignatureHash = 0;
-	int64 PayloadSize = 0;
-	uint32 TileSize = 128;
-	uint32 TileBorderSize = 4;
-	bool bWrapBorder = true;
-	bool bUseBlockCompression = true;
-
-	bool operator==(const FNTCVTSharedProducerKey& Other) const
-	{
-		return TextureSet == Other.TextureSet
-			&& PayloadSignatureHash == Other.PayloadSignatureHash
-			&& PayloadSize == Other.PayloadSize
-			&& TileSize == Other.TileSize
-			&& TileBorderSize == Other.TileBorderSize
-			&& bWrapBorder == Other.bWrapBorder
-			&& bUseBlockCompression == Other.bUseBlockCompression;
-	}
-};
-
-uint32 GetTypeHash(const FNTCVTSharedProducerKey& Key)
-{
-	uint32 Hash = ::GetTypeHash(Key.TextureSet);
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.PayloadSignatureHash));
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.PayloadSize));
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.TileSize));
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.TileBorderSize));
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.bWrapBorder));
-	Hash = HashCombine(Hash, ::GetTypeHash(Key.bUseBlockCompression));
-	return Hash;
-}
-
-struct FNTCVTSharedProducerEntry
-{
-	FVirtualTextureProducerHandle ProducerHandle;
-	FTextureRHIRef LatentTextureRHI;
-	FShaderResourceViewRHIRef LatentSRV;
-	FBufferRHIRef WeightsBufferRHI;
-	FShaderResourceViewRHIRef WeightsSRV;
-	int32 RefCount = 0;
 };
 
 class FNTCVTSharedProducerRegistry
@@ -533,10 +667,12 @@ public:
 		const FNTCVTSharedProducerKey& Key,
 		const FName ProducerName,
 		FNTCVTParsedPayload& InOutPayload,
+		const TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe>& CompressedPayload,
 		const TArray<FNTCVTLayerRuntimeDesc>& Layers,
 		uint32 NumTilesX,
 		uint32 NumTilesY,
-		uint32 MaxLevel)
+		uint32 MaxLevel,
+		int32 InitialResidentStartMip)
 	{
 		check(IsInRenderingThread());
 
@@ -547,9 +683,16 @@ public:
 		}
 
 		TSharedPtr<FNTCVTSharedProducerEntry> Entry = MakeShared<FNTCVTSharedProducerEntry>();
+		Entry->ProducerId = ++NextProducerId;
 		Entry->RefCount = 1;
+		Entry->LatentWidth = InOutPayload.LatentWidth;
+		Entry->LatentHeight = InOutPayload.LatentHeight;
+		Entry->LatentArraySize = InOutPayload.LatentArraySize;
+		Entry->LatentMipLevels = InOutPayload.LatentMipLevels;
+		Entry->PinnedStartMip = InitialResidentStartMip;
+		Entry->CompressedPayload = Key.bLazyLatentStreaming ? CompressedPayload : nullptr;
 
-		// 1. 在 UE 主 D3D12 设备上创建 PF_B4G4R4A4 Latent Texture2DArray 并上传全部 Mip/Layer。
+		// 1. 创建 PF_B4G4R4A4 Latent Texture2DArray，并上传初始常驻 Mip（按需模式下仅粗层常驻）。
 		const FRHITextureCreateDesc LatentDesc = FRHITextureCreateDesc::Create2DArray(
 			TEXT("NTC.VT.LatentGrid"),
 			InOutPayload.LatentWidth,
@@ -560,34 +703,7 @@ public:
 			.SetFlags(ETextureCreateFlags::ShaderResource);
 
 		Entry->LatentTextureRHI = RHICmdList.CreateTexture(LatentDesc);
-		// UE 5.8 中 LockTexture/UnlockTexture 定义在 FRHICommandListImmediate 上，InitRHI 运行于渲染线程可直接获取立即命令列表。
-		FRHICommandListImmediate& ImmCmdList = FRHICommandListImmediate::Get();
-		for (const FNTCVTLatentSlice& Slice : InOutPayload.LatentSlices)
-		{
-			const FRHILockTextureArgs LockArgs = FRHILockTextureArgs::Lock2DArray(
-				Entry->LatentTextureRHI,
-				static_cast<uint32>(Slice.ArrayLayer),
-				static_cast<uint32>(Slice.MipLevel),
-				RLM_WriteOnly,
-				/*bLockWithinMiptail=*/false);
-			const FRHILockTextureResult LockResult = ImmCmdList.LockTexture(LockArgs);
-			if (LockResult.Data)
-			{
-				const int32 RowBytes = Slice.Width * kBgra4BytesPerPixel;
-				for (int32 Row = 0; Row < Slice.Height; ++Row)
-				{
-					const int64 SrcOffset = static_cast<int64>(Row) * Slice.RowPitch;
-					if (SrcOffset + RowBytes <= Slice.Bytes.Num())
-					{
-						FMemory::Memcpy(
-							static_cast<uint8*>(LockResult.Data) + static_cast<int64>(Row) * LockResult.Stride,
-							Slice.Bytes.GetData() + SrcOffset,
-							RowBytes);
-					}
-				}
-				ImmCmdList.UnlockTexture(LockArgs);
-			}
-		}
+		UploadLatentSlicesOnRenderThread(Entry->LatentTextureRHI, InOutPayload.LatentSlices);
 
 		Entry->LatentSRV = RHICmdList.CreateShaderResourceView(
 			Entry->LatentTextureRHI,
@@ -641,6 +757,7 @@ public:
 		ProducerDesc.Priority = EVTProducerPriority::Normal;
 
 		FNTCVTSharedProducerInitDesc InitDesc;
+		InitDesc.ProducerId = Entry->ProducerId;
 		InitDesc.ProducerDesc = ProducerDesc;
 		InitDesc.Constants = InOutPayload.Constants;
 		InitDesc.LatentSRV = Entry->LatentSRV;
@@ -649,18 +766,77 @@ public:
 		InitDesc.bWrapBorder = Key.bWrapBorder;
 		InitDesc.bUseBlockCompression = Key.bUseBlockCompression;
 		InitDesc.LatentMipCount = InOutPayload.LatentMipLevels;
+		InitDesc.InitialResidentStartMip = InitialResidentStartMip;
+		InitDesc.OwnerEntry = Entry;
 
-		FNTCVirtualTextureProducer* Producer = new FNTCVirtualTextureProducer(InitDesc);
+		FNTCVirtualTextureProducer* Producer = new FNTCVirtualTextureProducer(InitDesc, PagesProducedTotal);
+		Entry->ProducerPtr = Producer;
 		Entry->ProducerHandle = GetRendererModule().RegisterVirtualTextureProducer(RHICmdList, ProducerDesc, Producer);
 
 		Entries.Add(Key, Entry);
+		EntriesById.Add(Entry->ProducerId, Entry);
+
+		// 将初始常驻 Latent Mip 登记入全局 LRU 缓存预算。
+		SyncBudgetAndRegisterMips(Entry, InitialResidentStartMip, InOutPayload.LatentMipLevels - 1, /*bPinned=*/true);
 		return Entry->ProducerHandle;
+	}
+
+	void OnAsyncLatentMipReady(const TWeakPtr<FNTCVTSharedProducerEntry>& WeakEntry, int32 NeuralMip, TArray<FNTCVTLatentSlice>&& Slices)
+	{
+		check(IsInRenderingThread());
+		TSharedPtr<FNTCVTSharedProducerEntry> Entry = WeakEntry.Pin();
+		if (!Entry.IsValid() || !Entry->LatentTextureRHI.IsValid() || !Entry->ProducerPtr)
+		{
+			return;
+		}
+
+		UploadLatentSlicesOnRenderThread(Entry->LatentTextureRHI, Slices);
+		Entry->ProducerPtr->OnNeuralMipUploaded(NeuralMip);
+		LatentMipsLoadedTotal.IncrementExchange();
+
+		const bool bPinned = (NeuralMip >= Entry->PinnedStartMip);
+		SyncBudgetAndRegisterMips(Entry, NeuralMip, NeuralMip, bPinned);
+	}
+
+	void OnAsyncLatentMipFailed(const TWeakPtr<FNTCVTSharedProducerEntry>& WeakEntry, int32 NeuralMip, const FString& Error)
+	{
+		check(IsInRenderingThread());
+		if (TSharedPtr<FNTCVTSharedProducerEntry> Entry = WeakEntry.Pin())
+		{
+			if (Entry->ProducerPtr)
+			{
+				// 解压失败时清除 Pending 状态，允许后续重试而非永久卡在 Pending。
+				Entry->ProducerPtr->OnNeuralMipEvicted(NeuralMip);
+			}
+		}
+		UE_LOG(LogNTCVT, Error, TEXT("Phase=AsyncLatentLoad Mip=%d failed: %s"), NeuralMip, *Error);
+	}
+
+	bool TryConsumeGlobalPageBudget(uint32 CurrentFrame, int32 GlobalMaxPagesPerFrame)
+	{
+		check(IsInRenderingThread());
+		if (GlobalBudgetFrameNumber != CurrentFrame)
+		{
+			GlobalBudgetFrameNumber = CurrentFrame;
+			GlobalPagesDispatchedThisFrame = 0;
+		}
+		if (GlobalPagesDispatchedThisFrame >= FMath::Max(1, GlobalMaxPagesPerFrame))
+		{
+			return false;
+		}
+		++GlobalPagesDispatchedThisFrame;
+		return true;
+	}
+
+	void TouchCache(uint64 ProducerId, int32 NeuralMip, uint64 CurrentFrame)
+	{
+		check(IsInRenderingThread());
+		LatentCache.Touch(FNTCVTLatentCacheKey{ ProducerId, NeuralMip }, CurrentFrame);
 	}
 
 	void Release(const FNTCVTSharedProducerKey& Key)
 	{
 		check(IsInRenderingThread());
-
 		TSharedPtr<FNTCVTSharedProducerEntry>* Found = Entries.Find(Key);
 		if (!Found)
 		{
@@ -671,25 +847,179 @@ public:
 		Entry->RefCount -= 1;
 		if (Entry->RefCount <= 0)
 		{
-			if (Entry->ProducerHandle.IsValid())
-			{
-				GetRendererModule().ReleaseVirtualTextureProducer(Entry->ProducerHandle);
-				Entry->ProducerHandle = FVirtualTextureProducerHandle();
-			}
-			Entry->LatentSRV.SafeRelease();
-			Entry->LatentTextureRHI.SafeRelease();
-			Entry->WeightsSRV.SafeRelease();
-			Entry->WeightsBufferRHI.SafeRelease();
+			DestroyEntryOnRenderThread(Entry);
+			EntriesById.Remove(Entry->ProducerId);
 			Entries.Remove(Key);
+			PublishAtomicStats();
 		}
 	}
 
+	void ShutdownAll()
+	{
+		auto CleanupFn = [this]()
+		{
+			for (TPair<FNTCVTSharedProducerKey, TSharedPtr<FNTCVTSharedProducerEntry>>& Pair : Entries)
+			{
+				DestroyEntryOnRenderThread(Pair.Value);
+			}
+			Entries.Reset();
+			EntriesById.Reset();
+			LatentCache.Reset();
+			PublishAtomicStats();
+		};
+		if (IsInRenderingThread() || !GIsThreadedRendering)
+		{
+			CleanupFn();
+		}
+		else
+		{
+			ENQUEUE_RENDER_COMMAND(NTCVTShutdownSharedProducers)([CleanupFn](FRHICommandListImmediate&)
+			{
+				CleanupFn();
+			});
+			FlushRenderingCommands();
+		}
+	}
+
+	void GetStats(FNTCVTRuntimeStats& OutStats) const
+	{
+		// 全部从原子快照读取，Game Thread 调用无锁且无数据竞态。
+		OutStats.ActiveProducers = AtomicActiveProducers.Load();
+		OutStats.LatentCacheResidentBytes = AtomicLatentResidentBytes.Load();
+		OutStats.LatentCacheBudgetBytes = static_cast<int64>(FNTCVTProducerModule::GetLatentCacheBudgetMB()) * 1024ll * 1024ll;
+		OutStats.LatentCacheEntries = AtomicLatentEntryCount.Load();
+		OutStats.PagesProducedTotal = PagesProducedTotal.Load();
+		OutStats.LatentMipsLoadedTotal = LatentMipsLoadedTotal.Load();
+		OutStats.LatentMipsEvictedTotal = LatentMipsEvictedTotal.Load();
+	}
+
 private:
+	void DestroyEntryOnRenderThread(const TSharedPtr<FNTCVTSharedProducerEntry>& Entry)
+	{
+		if (!Entry.IsValid())
+		{
+			return;
+		}
+		LatentCache.RemoveProducer(Entry->ProducerId);
+		Entry->ProducerPtr = nullptr;
+		if (Entry->ProducerHandle.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("Renderer")))
+		{
+			GetRendererModule().ReleaseVirtualTextureProducer(Entry->ProducerHandle);
+			Entry->ProducerHandle = FVirtualTextureProducerHandle();
+		}
+		Entry->LatentSRV.SafeRelease();
+		Entry->LatentTextureRHI.SafeRelease();
+		Entry->WeightsSRV.SafeRelease();
+		Entry->WeightsBufferRHI.SafeRelease();
+		Entry->CompressedPayload.Reset();
+	}
+
+	void ApplyEvictions(const TArray<FNTCVTLatentCacheKey>& Evicted)
+	{
+		for (const FNTCVTLatentCacheKey& Key : Evicted)
+		{
+			if (TWeakPtr<FNTCVTSharedProducerEntry>* WeakPtr = EntriesById.Find(Key.ProducerId))
+			{
+				if (TSharedPtr<FNTCVTSharedProducerEntry> Victim = WeakPtr->Pin())
+				{
+					if (Victim->ProducerPtr)
+					{
+						Victim->ProducerPtr->OnNeuralMipEvicted(Key.NeuralMip);
+					}
+				}
+			}
+			LatentMipsEvictedTotal.IncrementExchange();
+		}
+	}
+
+	void SyncBudgetAndRegisterMips(const TSharedPtr<FNTCVTSharedProducerEntry>& Entry, int32 StartMip, int32 EndMip, bool bPinned)
+	{
+		const int64 BudgetBytes = static_cast<int64>(FNTCVTProducerModule::GetLatentCacheBudgetMB()) * 1024ll * 1024ll;
+		TArray<FNTCVTLatentCacheKey> Evicted;
+		if (LatentCache.GetBudgetBytes() != BudgetBytes)
+		{
+			LatentCache.SetBudgetBytes(BudgetBytes, Evicted);
+		}
+		for (int32 Mip = StartMip; Mip <= EndMip; ++Mip)
+		{
+			const int64 MipBytes = ComputeLatentMipBytes(Entry->LatentWidth, Entry->LatentHeight, Entry->LatentArraySize, Mip);
+			LatentCache.InsertOrUpdate(
+				FNTCVTLatentCacheKey{ Entry->ProducerId, Mip },
+				MipBytes,
+				GFrameNumberRenderThread,
+				bPinned,
+				Evicted);
+		}
+		ApplyEvictions(Evicted);
+		PublishAtomicStats();
+	}
+
+	void PublishAtomicStats()
+	{
+		AtomicActiveProducers.Store(Entries.Num());
+		AtomicLatentResidentBytes.Store(LatentCache.GetResidentBytes());
+		AtomicLatentEntryCount.Store(LatentCache.GetEntryCount());
+	}
+
+	uint64 NextProducerId = 0;
+	uint32 GlobalBudgetFrameNumber = MAX_uint32;
+	int32 GlobalPagesDispatchedThisFrame = 0;
+	FNTCVTLatentLRUCache LatentCache;
 	TMap<FNTCVTSharedProducerKey, TSharedPtr<FNTCVTSharedProducerEntry>> Entries;
+	TMap<uint64, TWeakPtr<FNTCVTSharedProducerEntry>> EntriesById;
+	TAtomic<int32> AtomicActiveProducers{ 0 };
+	TAtomic<int64> AtomicLatentResidentBytes{ 0 };
+	TAtomic<int32> AtomicLatentEntryCount{ 0 };
+	TAtomic<uint64> PagesProducedTotal{ 0 };
+	TAtomic<uint64> LatentMipsLoadedTotal{ 0 };
+	TAtomic<uint64> LatentMipsEvictedTotal{ 0 };
 };
 
+void ScheduleAsyncLatentMipLoad(const TWeakPtr<FNTCVTSharedProducerEntry>& WeakEntry, int32 NeuralMip)
+{
+	check(IsInRenderingThread());
+	TSharedPtr<FNTCVTSharedProducerEntry> Entry = WeakEntry.Pin();
+	if (!Entry.IsValid() || !Entry->CompressedPayload.IsValid())
+	{
+		FNTCVTSharedProducerRegistry::Get().OnAsyncLatentMipFailed(WeakEntry, NeuralMip, TEXT("Missing compressed payload for async latent load"));
+		return;
+	}
+
+	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> PayloadCopy = Entry->CompressedPayload;
+	// 严格遵守 A-M6：仅在后台线程池执行 CPU GDeflate 解压，完成后切回渲染线程执行 RHI 上传。
+	Async(EAsyncExecution::ThreadPool, [WeakEntry, PayloadCopy, NeuralMip]()
+	{
+		TArray<FNTCVTLatentSlice> Slices;
+		FString Error;
+		const bool bOk = NTCVTDecompressLatentMip(*PayloadCopy, NeuralMip, Slices, Error);
+
+		ENQUEUE_RENDER_COMMAND(NTCVTUploadAsyncLatentMip)(
+			[WeakEntry, NeuralMip, bOk, Slices = MoveTemp(Slices), Error = MoveTemp(Error)](FRHICommandListImmediate&) mutable
+			{
+				if (bOk)
+				{
+					FNTCVTSharedProducerRegistry::Get().OnAsyncLatentMipReady(WeakEntry, NeuralMip, MoveTemp(Slices));
+				}
+				else
+				{
+					FNTCVTSharedProducerRegistry::Get().OnAsyncLatentMipFailed(WeakEntry, NeuralMip, Error);
+				}
+			});
+	});
+}
+
+void TouchLatentCacheOnRenderThread(uint64 ProducerId, int32 NeuralMip, uint64 CurrentFrame)
+{
+	FNTCVTSharedProducerRegistry::Get().TouchCache(ProducerId, NeuralMip, CurrentFrame);
+}
+
+bool TryConsumeGlobalPageBudgetOnRenderThread(uint32 CurrentFrame, int32 GlobalMaxPagesPerFrame)
+{
+	return FNTCVTSharedProducerRegistry::Get().TryConsumeGlobalPageBudget(CurrentFrame, GlobalMaxPagesPerFrame);
+}
+
 /**
- * FVirtualTexture2DResource 子类（M1）：
+ * FVirtualTexture2DResource 子类（M1/M2）：
  * 覆写 GetProducerLayerIndex() 返回所属 SlotIndex，通过 FNTCVTSharedProducerRegistry 与同组其它槽位共享
  * 唯一的 ProducerHandle 及 Latent/Weights GPU 资源。
  */
@@ -700,17 +1030,22 @@ public:
 		const UNTCVirtualTextureLayer* InOwner,
 		const UNTCTextureSet* InTextureSet,
 		FNTCVTParsedPayload&& InPayload,
+		TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe>&& InCompressedPayload,
 		TArray<FNTCVTLayerRuntimeDesc>&& InLayers,
 		int32 InSlotIndex,
 		uint32 InTileSize,
 		uint32 InTileBorderSize,
 		bool bInWrapBorder,
-		bool bInUseBlockCompression)
+		bool bInUseBlockCompression,
+		bool bInLazyLatentStreaming,
+		int32 InInitialResidentStartMip)
 		: Payload(MoveTemp(InPayload))
+		, CompressedPayload(MoveTemp(InCompressedPayload))
 		, Layers(MoveTemp(InLayers))
 		, SlotIndex(InSlotIndex)
 		, TileSize(InTileSize)
 		, TileBorderSize(InTileBorderSize)
+		, InitialResidentStartMip(InInitialResidentStartMip)
 	{
 		TextureName = InOwner->GetFName();
 		PackageName = InOwner->GetOutermost()->GetFName();
@@ -723,6 +1058,7 @@ public:
 		SharedKey.TileBorderSize = InTileBorderSize;
 		SharedKey.bWrapBorder = bInWrapBorder;
 		SharedKey.bUseBlockCompression = bInUseBlockCompression;
+		SharedKey.bLazyLatentStreaming = bInLazyLatentStreaming;
 
 		const FNTCVTLayerRuntimeDesc& MyLayer = Layers[SlotIndex];
 		bSRGB = MyLayer.bSRGB;
@@ -758,21 +1094,22 @@ public:
 			SharedKey,
 			ProducerName,
 			Payload,
+			CompressedPayload,
 			Layers,
 			NumTilesX,
 			NumTilesY,
-			MaxLevel);
+			MaxLevel,
+			InitialResidentStartMip);
 		bAcquiredSharedProducer = ProducerHandle.IsValid();
 
-		// 上传/复用完成后立刻释放 CPU 侧中间字节，避免双份 RAM 驻留。
+		// 上传/复用完成后释放本 Resource 上的临时 CPU 缓冲。
 		Payload.LatentSlices.Empty();
 		Payload.WeightsBytes.Empty();
+		CompressedPayload.Reset();
 	}
 
 	virtual void ReleaseRHI() override
 	{
-		// 关键生命周期保护：ProducerHandle 由 FNTCVTSharedProducerRegistry 引用计数托管，
-		// 先清空本 Resource 上的副本再调基类 ReleaseRHI()，避免单槽销毁提前释放共享 Producer。
 		ProducerHandle = FVirtualTextureProducerHandle();
 		FVirtualTexture2DResource::ReleaseRHI();
 		if (bAcquiredSharedProducer)
@@ -786,6 +1123,7 @@ private:
 	FName ProducerName;
 	FNTCVTSharedProducerKey SharedKey;
 	FNTCVTParsedPayload Payload;
+	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> CompressedPayload;
 	TArray<FNTCVTLayerRuntimeDesc> Layers;
 	int32 SlotIndex = 0;
 	EPixelFormat Format = PF_BC7;
@@ -794,6 +1132,7 @@ private:
 	uint32 NumTilesX = 1;
 	uint32 NumTilesY = 1;
 	uint32 MaxLevel = 0;
+	int32 InitialResidentStartMip = 0;
 	bool bAcquiredSharedProducer = false;
 };
 
@@ -811,6 +1150,16 @@ FNTCVTCapabilitySnapshot CaptureRuntimeCapabilities(const UNTCVirtualTextureLaye
 }
 } // namespace
 
+void NTCVTShutdownSharedProducers()
+{
+	FNTCVTSharedProducerRegistry::Get().ShutdownAll();
+}
+
+void NTCVTGetSharedProducerStats(FNTCVTRuntimeStats& OutStats)
+{
+	FNTCVTSharedProducerRegistry::Get().GetStats(OutStats);
+}
+
 UNTCVirtualTextureLayer::UNTCVirtualTextureLayer(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
 {
@@ -825,8 +1174,6 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 	const TCHAR* ActiveRHI = GDynamicRHI ? GDynamicRHI->GetName() : TEXT("None");
 	if (Policy.Decision == ENTCVTFallbackDecision::FallbackToSourceSVT)
 	{
-		// PA5：不直接复用 FallbackSourceVT->CreateResource()（避免跨 UTexture 共享 FTextureResource 所有权引发 GC/重载悬空），
-		// 返回 nullptr 并记录明确回退日志，由上层材质绑定切换至 FallbackSourceVT。
 		UE_LOG(LogNTCVT, Warning, TEXT("Asset=%s Phase=CreateResource RHI=%s Fallback=SourceSVT Target=%s Reason=%s"),
 			*GetName(), ActiveRHI, FallbackSourceVT ? *FallbackSourceVT->GetName() : TEXT("None"), *Policy.Reason);
 		return nullptr;
@@ -838,21 +1185,25 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 		return nullptr;
 	}
 
-	TArray<uint8> PayloadBytes;
-	if (!TextureSet->CopyCompressedPayload(PayloadBytes))
+	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> PayloadBytes = MakeShared<TArray<uint8>, ESPMode::ThreadSafe>();
+	if (!TextureSet->CopyCompressedPayload(*PayloadBytes))
 	{
 		UE_LOG(LogNTCVT, Error, TEXT("Asset=%s Phase=CreateResource RHI=%s failed to copy .ntc payload from %s"),
 			*GetName(), ActiveRHI, *TextureSet->GetName());
 		return nullptr;
 	}
 
+	const bool bLazyLatent = FNTCVTProducerModule::UseLazyLatentStreaming();
+	// 单次解析：按需流送模式仅解压最粗 kPinnedCoarseMipCount 级常驻，关闭时全量解压。
 	FNTCVTParsedPayload Parsed;
 	FString LoadError;
-	if (!NTCVTLoadPayloadForGPU(PayloadBytes, Parsed, LoadError))
+	const int32 MaxCoarseMips = bLazyLatent ? kPinnedCoarseMipCount : 0;
+	if (!NTCVTLoadPayloadForGPU(*PayloadBytes, Parsed, LoadError, MaxCoarseMips))
 	{
 		UE_LOG(LogNTCVT, Error, TEXT("Asset=%s Phase=LoadPayload RHI=%s %s"), *GetName(), ActiveRHI, *LoadError);
 		return nullptr;
 	}
+	const int32 InitialResidentStartMip = Parsed.InitialResidentStartMip;
 
 	if (!Parsed.Slots.IsValidIndex(SlotIndex) || SlotIndex >= FNTCVTLayerLayout::MaxLayersPerProducer)
 	{
@@ -885,7 +1236,7 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 	const uint32 FinalBorderSize = FVirtualTextureBuildSettings::ClampAndAlignTileBorderSize(TileBorderSize);
 
 	UE_LOG(LogNTCVT, Display,
-		TEXT("Asset=%s Phase=CreateResource Slot=%d/%d (%s) %dx%d Mips=%d Latent=%dx%dx%d(%d mips) Tile=%u+%u PoolFmt=%s sRGB=%d"),
+		TEXT("Asset=%s Phase=CreateResource Slot=%d/%d (%s) %dx%d Mips=%d Latent=%dx%dx%d(%d mips,PinnedFrom=%d) Tile=%u+%u PoolFmt=%s sRGB=%d"),
 		*GetName(),
 		SlotIndex,
 		TotalLayers,
@@ -897,6 +1248,7 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 		Parsed.LatentHeight,
 		Parsed.LatentArraySize,
 		Parsed.LatentMipLevels,
+		InitialResidentStartMip,
 		FinalTileSize,
 		FinalBorderSize,
 		GPixelFormats[LayerDescs[SlotIndex].PhysicalFormat].Name,
@@ -906,12 +1258,15 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 		this,
 		TextureSet,
 		MoveTemp(Parsed),
+		MoveTemp(PayloadBytes),
 		MoveTemp(LayerDescs),
 		SlotIndex,
 		FinalTileSize,
 		FinalBorderSize,
 		bWrapBorder,
-		bUseBCn);
+		bUseBCn,
+		bLazyLatent,
+		InitialResidentStartMip);
 }
 
 ETextureClass UNTCVirtualTextureLayer::GetTextureClass() const
