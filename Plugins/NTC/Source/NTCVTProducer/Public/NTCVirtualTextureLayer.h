@@ -56,6 +56,8 @@ public:
 	virtual bool IsCurrentlyVirtualTextured() const override { return true; }
 	virtual float GetSurfaceWidth() const override;
 	virtual float GetSurfaceHeight() const override;
+	virtual float GetSurfaceDepth() const override { return 0; }
+	virtual uint32 GetSurfaceArraySize() const override { return 0; }
 	//~ End UTexture Interface.
 
 #if WITH_EDITOR
