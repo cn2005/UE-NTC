@@ -1089,6 +1089,12 @@ public:
 		SamplerInit.AddressV = SharedKey.bWrapBorder ? AM_Wrap : AM_Clamp;
 		SamplerStateRHI = GetOrCreateSamplerState(SamplerInit);
 
+		// 兜底非空 2D TextureRHI：VT 渲染走 ProducerHandle/AllocatedVT，但缩略图或旧 2D 预览路径可能读取基类 TextureRHI。
+		if (GBlackTexture && GBlackTexture->TextureRHI.IsValid())
+		{
+			TextureRHI = GBlackTexture->TextureRHI;
+		}
+
 		ProducerHandle = FNTCVTSharedProducerRegistry::Get().AcquireOrCreate(
 			RHICmdList,
 			SharedKey,
