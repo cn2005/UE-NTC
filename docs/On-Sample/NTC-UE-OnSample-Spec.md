@@ -1,9 +1,12 @@
-# NTC On-Sample 规格（未来研究版 / Out of Scope for v0.2）
+# NTC On-Sample 规格（历史总草稿 / 已拆分为方案 A 与方案 B）
 
-> 状态：v0.1 **研究草稿（不属于当前 v0.2.0 On-Load 独立插件发布范围）**；架构方案待原型验证，不是已实现能力声明。  
-> 日期：2026-11-25  
+> 状态：**已由双标准基线规格替代（Superseded on 2026-11-27）**。本文件保留作为早期研究记录；最新架构决策与具体实现规格请直接查阅：  
+> - **架构与权衡总览**：[NTC-UE-VT-Routes-And-Tradeoffs.md](./NTC-UE-VT-Routes-And-Tradeoffs.md)（v1.0，方案 A vs 方案 B 双标准基线）  
+> - **方案 A（实时渲染标准基线 — VT Page Producer）**：[NTC-UE-PlanA-Realtime-Spec.md](./NTC-UE-PlanA-Realtime-Spec.md)  
+> - **方案 B（离线渲染标准基线 — Path Tracer Shader On-Sample）**：[NTC-UE-PlanB-Offline-Spec.md](./NTC-UE-PlanB-Offline-Spec.md)  
+> 日期：2026-11-25（归档日期：2026-11-27）  
 > 目标引擎：UE 5.8 源码构建；首个目标平台 Windows x86_64 + NVIDIA DX12。  
-> 背景实测：[On-Load VT Benchmark](./NTC-UE-OnLoad-VT-Benchmark.md)。总规格：[NTC-UE-Spec.md](./NTC-UE-Spec.md)。
+> 背景实测：[On-Load VT Benchmark](../On-Load/NTC-UE-OnLoad-VT-Benchmark.md)。总规格：[NTC-UE-Spec.md](../NTC-UE-Spec.md)。
 
 ## 1. 结论与术语
 

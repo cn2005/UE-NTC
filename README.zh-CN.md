@@ -37,7 +37,7 @@
 - **不支持 Virtual Texture**：On-Load 解码产出 `NeverStream = true` 的常规 `UTexture2D`，无法接入 UE VT 物理页池。在 VT 主导场景中仅转换少量残留非 VT 贴图，可能因 `libntc.dll`（6.67 MB）固定开销与单通道 BC4 膨胀产生包体负优化及首次 PSO 编译延迟；内置预检门控会默认拦截此类目录。
 - **运行时权衡**：在 124 套场景测试中，出生点同步解码 40 套（135 张贴图）使预暖后首帧加载耗时由 0.90 s 增至 5.54 s，独立设备解码期间存在瞬时内存与显存峰值（RAM Δ +1,922 MB、VRAM Δ +1,813 MB，含 +778.6 MB 双设备瞬时毛刺）。
 
-完整对照方法与原始数据见 [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md)。
+完整对照方法与原始数据见 [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)。
 
 ---
 

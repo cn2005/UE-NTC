@@ -37,7 +37,7 @@ This repository is **not** an official NVIDIA or Epic Games product.
 - **Virtual Texture exclusion:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's Virtual Texture physical pool. In VT-dominated projects, converting only a small number of remaining non-VT textures can increase net build size (due to `libntc.dll`'s 6.67 MB footprint and single-channel BC4 expansion) and add initial PSO compile latency; the built-in Preflight Gate blocks such folders by default.
 - **Runtime trade-offs:** Decoding 40 sets (135 textures) synchronously on level load in the 124-set test increased post-warmup first-frame load from 0.90 s to 5.54 s, with transient decode-time memory spikes (+1,922 MB RAM Δ / +1,813 MB VRAM Δ, including a +778.6 MB dual-device spike).
 
-Detailed benchmark methodology and reproduction logs are available in [docs/NTC-UE-OnLoad-VT-Benchmark.md](docs/NTC-UE-OnLoad-VT-Benchmark.md).
+Detailed benchmark methodology and reproduction logs are available in [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md).
 
 ---
 
@@ -154,11 +154,13 @@ Open **Project Settings → Plugins → NTC**, enable **Strip Source Textures Wh
 ## Documentation
 
 - [Plugin Internals & Module Guide](Plugins/NTC/README.md)
-- [2×2 Virtual Texture Benchmark & Engineering Conclusions (ZH)](docs/NTC-UE-OnLoad-VT-Benchmark.md)
-- [On-Load Design Decisions & Scope (ZH)](docs/NTC-UE-OnLoad.md)
-- [Build, Cook, Shipping & Robustness Test Log (ZH)](docs/NTC-UE-OnLoad-Build.md)
+- [2×2 Virtual Texture Benchmark & Engineering Conclusions (ZH)](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)
+- [On-Load Design Decisions & Scope (ZH)](docs/On-Load/NTC-UE-OnLoad.md)
+- [Build, Cook, Shipping & Robustness Test Log (ZH)](docs/On-Load/NTC-UE-OnLoad-Build.md)
 - [Overall Technical Spec v0.3 (ZH)](docs/NTC-UE-Spec.md)
-- [Future Research: On-Sample / VT Page Producer Spec (ZH, out of scope for v0.2)](docs/NTC-UE-OnSample-Spec.md)
+- [Virtual Texture Dual-Baseline Routes & Trade-Offs (ZH)](docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md)
+- [Plan A: Real-Time VT Page Producer Spec (ZH)](docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md)
+- [Plan B: Offline / Path Tracer Spec (ZH)](docs/On-Sample/NTC-UE-PlanB-Offline-Spec.md)
 
 ---
 
