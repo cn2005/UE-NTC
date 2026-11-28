@@ -3,6 +3,7 @@
 #include "NTCMaterialBinding.h"
 #include "NTCSemantic.h"
 #include "NTCTextureSet.h"
+#include "NTCVirtualTextureLayer.h"
 
 UNTCTextureSetFactory::UNTCTextureSetFactory()
 {
@@ -42,4 +43,16 @@ UNTCMaterialBindingFactory::UNTCMaterialBindingFactory()
 UObject* UNTCMaterialBindingFactory::FactoryCreateNew(UClass* InClass, UObject* InParent, FName InName, EObjectFlags Flags, UObject*, FFeedbackContext*)
 {
 	return NewObject<UNTCMaterialBinding>(InParent, InClass, InName, Flags);
+}
+
+UNTCVirtualTextureLayerFactory::UNTCVirtualTextureLayerFactory()
+{
+	SupportedClass = UNTCVirtualTextureLayer::StaticClass();
+	bCreateNew = true;
+	bEditAfterNew = true;
+}
+
+UObject* UNTCVirtualTextureLayerFactory::FactoryCreateNew(UClass* InClass, UObject* InParent, FName InName, EObjectFlags Flags, UObject*, FFeedbackContext*)
+{
+	return NewObject<UNTCVirtualTextureLayer>(InParent, InClass, InName, Flags);
 }

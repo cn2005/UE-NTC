@@ -4,7 +4,10 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "NTCEditorLibrary.generated.h"
 
+class UMaterialInstanceConstant;
+class UMaterialInterface;
 class UNTCTextureSet;
+class UNTCVirtualTextureLayer;
 
 /** 文件夹 NTC On-Load 预检结论。 */
 UENUM(BlueprintType)
@@ -135,4 +138,31 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "NTC|Editor")
 	static int32 ReplaceStaticMeshMaterialsWithNTC(const FString& FolderPath, const FString& BindingFolderFilter = TEXT(""));
+
+	/**
+	 * 方案 A（VT Page Producer）：为指定 UNTCTextureSet 的全部有效通道槽幂等生成或更新 UNTCVirtualTextureLayer 代理资产。
+	 * OutputFolder 为空时默认输出到 TextureSet 所在目录；生成的代理资产命名为 VTL_<SetName>_<SlotParam>。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|VirtualTexture")
+	static TArray<UNTCVirtualTextureLayer*> CreateVirtualTextureLayersForSet(
+		UNTCTextureSet* TextureSet,
+		const FString& OutputFolder = TEXT(""),
+		int32 TileSize = 128,
+		int32 TileBorderSize = 4,
+		bool bWrapBorder = true);
+
+	/**
+	 * 方案 A（VT Page Producer）：基于源材质/主材质与 UNTCTextureSet 幂等生成或更新标准 VT 材质实例，
+	 * 自动生成各槽位 UNTCVirtualTextureLayer 并绑定到对应的 Virtual Texture 材质参数槽。
+	 * 注意：目标主材质对应参数节点的 Sampler Type 需为 Virtual Color / Virtual Normal / Virtual Linear Color 等 VT 类型。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|VirtualTexture")
+	static UMaterialInstanceConstant* CreateVirtualTextureMaterialInstance(
+		UMaterialInterface* SourceOrParentMaterial,
+		UNTCTextureSet* TextureSet,
+		const FString& OutputFolder = TEXT(""),
+		const FString& AssetName = TEXT(""),
+		int32 TileSize = 128,
+		int32 TileBorderSize = 4,
+		bool bWrapBorder = true);
 };

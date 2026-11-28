@@ -13,6 +13,7 @@ public class NTCEditor : ModuleRules
 			"Core",
 			"CoreUObject",
 			"Engine",
+			"RenderCore",
 			"ImageCore",
 			"AssetRegistry",
 			"DeveloperSettings",
@@ -21,7 +22,8 @@ public class NTCEditor : ModuleRules
 			"ToolMenus",
 			"ContentBrowser",
 			"AssetTools",
-			"NTC"
+			"NTC",
+			"NTCVTProducer"
 		});
 	}
 }

@@ -2,10 +2,12 @@
 
 #include "NTCCompressJob.h"
 #include "NTCDeveloperSettings.h"
+#include "NTCEditorLibrary.h"
 #include "NTCLog.h"
 #include "NTCMaterialBinding.h"
 #include "NTCSemantic.h"
 #include "NTCTextureSet.h"
+#include "NTCVirtualTextureLayer.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "AssetToolsModule.h"
@@ -912,6 +914,33 @@ void ExecuteBindFolder(const FToolMenuContext& Context)
 	}
 }
 
+void ExecuteCreateVTLayersForSelectedSets(const FToolMenuContext& Context)
+{
+	const UContentBrowserAssetContextMenuContext* AssetContext = Context.FindContext<UContentBrowserAssetContextMenuContext>();
+	if (!AssetContext)
+	{
+		return;
+	}
+	const TArray<UNTCTextureSet*> SelectedSets = AssetContext->LoadSelectedObjects<UNTCTextureSet>();
+	if (SelectedSets.Num() == 0)
+	{
+		return;
+	}
+
+	int32 TotalLayers = 0;
+	for (UNTCTextureSet* Set : SelectedSets)
+	{
+		const TArray<UNTCVirtualTextureLayer*> Layers = UNTCEditorLibrary::CreateVirtualTextureLayersForSet(Set);
+		TotalLayers += Layers.Num();
+	}
+
+	const FString Summary = FString::Printf(
+		TEXT("Plan A VT Layers Ready\n\nTextureSets processed: %d\nUNTCVirtualTextureLayer assets created/updated: %d\n\nAssign these VTL_* assets directly to Virtual Texture parameter slots on a VT Material Instance."),
+		SelectedSets.Num(),
+		TotalLayers);
+	FMessageDialog::Open(EAppMsgType::Ok, FText::FromString(Summary));
+}
+
 void RegisterFolderMenu()
 {
 	FToolMenuOwnerScoped OwnerScoped(FToolMenuOwner(TEXT("NTCEditor")));
@@ -929,6 +958,15 @@ void RegisterFolderMenu()
 		LOCTEXT("BindFolderTip", "Creates NTC TextureSets and MaterialBindings for eligible non-VT materials when preflight breakeven thresholds are met."),
 		FSlateIcon(),
 		FToolMenuExecuteAction::CreateStatic(&ExecuteBindFolder));
+
+	UToolMenu* SetMenu = UToolMenus::Get()->ExtendMenu("ContentBrowser.AssetContextMenu.NTCTextureSet");
+	FToolMenuSection& SetSection = SetMenu->FindOrAddSection("NTC", LOCTEXT("NTCSection", "NTC"));
+	SetSection.AddMenuEntry(
+		"NTCCreateVTLayers",
+		LOCTEXT("CreateVTLayers", "Create VT Layers (Plan A)"),
+		LOCTEXT("CreateVTLayersTip", "Creates or updates UNTCVirtualTextureLayer proxy assets for every channel slot of the selected NTC TextureSet."),
+		FSlateIcon(),
+		FToolMenuExecuteAction::CreateStatic(&ExecuteCreateVTLayersForSelectedSets));
 }
 
 FDelegateHandle GMenuStartupHandle;

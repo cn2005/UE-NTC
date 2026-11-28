@@ -1231,6 +1231,18 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 	CachedWidth = Parsed.ImageWidth;
 	CachedHeight = Parsed.ImageHeight;
 	SRGB = LayerDescs[SlotIndex].bSRGB;
+	if (LayerDescs[SlotIndex].bIsNormal)
+	{
+		CompressionSettings = TC_Normalmap;
+	}
+	else if (LayerDescs[SlotIndex].NumChannels == 1)
+	{
+		CompressionSettings = TC_Grayscale;
+	}
+	else
+	{
+		CompressionSettings = LayerDescs[SlotIndex].bSRGB ? TC_Default : TC_Masks;
+	}
 
 	const uint32 FinalTileSize = FVirtualTextureBuildSettings::ClampAndAlignTileSize(TileSize);
 	const uint32 FinalBorderSize = FVirtualTextureBuildSettings::ClampAndAlignTileBorderSize(TileBorderSize);
