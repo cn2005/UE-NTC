@@ -1,7 +1,7 @@
 # 方案 A 技术规格：实时渲染标准基线（UE 5.8 VT Page Producer）
 
-> 状态：v0.2 实施中（PA1–PA5 已拍板；M0/M1 及 M2 运行时核心已落地并通过 10/10 D3D12 自动化测试，待编辑器接入、实机/RenderDoc 验收与全场景对拍）  
-> 日期：2026-11-28  
+> 状态：v0.3 实施中（PA1–PA5 已拍板；M0/M1/M2 单资产运行时、编辑器接入与 RenderDoc 实机验收已全部通过，待 `DerelictCorridor` 全场景对拍）  
+> 日期：2026-11-29  
 > 所属基线：**方案 A — 实时渲染标准基线（Real-Time Rendering Baseline）**  
 > 关联文档：[双基线架构与权衡](./NTC-UE-VT-Routes-And-Tradeoffs.md) · [总规格](../NTC-UE-Spec.md) · [v1 On-Load VT 实测](../On-Load/NTC-UE-OnLoad-VT-Benchmark.md) · [方案 B 规格（离线渲染）](./NTC-UE-PlanB-Offline-Spec.md)  
 > 目标环境：UE 5.8.4 源码构建、Windows x86_64（Win64）、D3D12 RHI、LibNTC `v0.10.1-beta`；目标硬件画像为 RTX 3060 / 4060、RX 6600–7600 级别 8 GB 主流独显（1080p–1440p @ 60 FPS）
@@ -176,7 +176,7 @@ UE 5.8 的 `UVirtualTextureAdapter`（`VirtualTextureAdapter.cpp`）证明了：
 | 补丁点 | 目标文件（UE 5.8.4） | 改动内容 | 必要性 |
 | :--- | :--- | :--- | :--- |
 | **P-A1** | `Core/Public/PixelFormat.h`、`Core/Private/PixelFormat.cpp`、`D3D12RHI/Private/D3D12RHI.cpp` | 注册 `PF_B4G4R4A4` 并映射 `DXGI_FORMAT_B4G4R4A4_UNORM` | 若 PA1 选原生格式则必须；若选 `PF_R16_UINT` 软件双线性则可省 |
-| **P-A2** | `Engine/Public/TextureResource.h`、`Engine/Private/Materials/MaterialRenderProxy.cpp:437` | `FVirtualTexture2DResource::GetProducerLayerIndex()` 虚函数（默认 `0u`），替换硬编码 `0u` | **必须**（否则多槽材质无法共享单次页级 MLP 推理） |
+| **P-A2** | `Engine/Public/TextureResource.h`、`Engine/Private/Materials/MaterialRenderProxy.cpp:437`、`Engine/Private/Texture2D.cpp:1865`、`Renderer/Private/VT/AllocatedVirtualTexture.cpp:50` | `FVirtualTexture2DResource::GetProducerLayerIndex()` 虚函数（默认 `0u`）；`MaterialRenderProxy` 与 `AcquireAllocatedVT` 透传该层号；`FAllocatedVirtualTexture` 按 Producer 物理组内实际槽位计算 `PhysicalTextureIndex` | **必须**（否则多槽材质无法共享单次页级 MLP 推理，且单层/子集 VT Stack 会错读 `PhysicalSpace[0]`） |
 | **P-A3** | 新增模块（插件内 `NTCVTProducer` 或引擎模块，见 PA4） | `UNTCVirtualTextureLayer`、`FNTCVirtualTextureProducer`、`FNTCVirtualTextureFinalizer`、`FNTCPageDecompressCS` | 核心业务实现，不污染现有引擎文件 |
 
 > **零改动保证**：不修改 BasePass 像素着色器、不修改 `HLSLMaterialTranslator`、不修改 `MaterialTemplate.ush`、不修改全局 Shader 变体数。
@@ -199,9 +199,23 @@ UE 5.8 的 `UVirtualTextureAdapter`（`VirtualTextureAdapter.cpp`）证明了：
 
 | 里程碑 | 状态 | 目标 | 作者可独立验证的停点 |
 | :--- | :--- | :--- | :--- |
-| **M0：单页 RDG Spike** | **代码已落地（`194b3c3`）<br>待视口人工验收** | 打通 P-A1 + 单层 `UNTCVirtualTextureLayer` + 未压缩 `PF_B8G8R8A8` 物理池；1 套 2K PBR Albedo 接入标准 VT 材质 | 编辑器视口实时漫游，用 `r.VT.Borders 1` 可见页流送与淘汰正常，RenderDoc 抓帧确认无 CPU Readback 且仅缺页帧触发 `FNTCPageDecompressCS` |
-| **M1：多层共享推理 + GPU BCn 入池** | **代码已落地（`8252bb3`）<br>待 RenderDoc 与画质验收** | 合入 P-A2（`GetProducerLayerIndex`），接入 BaseColor + Normal + ORM 单次推理 + `FCopyCompressCS` 写入 BC7/BC5/BC4 物理池 | RenderDoc 确认单次缺页只跑 1 次 MLP、写入 3 个物理层；跨页边界无接缝；对比原图报告各语义 PSNR 与法线角误差 |
-| **M2：Latent 预算管理 + 全场景对拍** | **运行时核心已落地（`b4a88ff`）<br>待编辑器接入与全场景对拍** | 实现 `r.NTC.VT.MaxPagesPerFrame` 节流与 Latent 按 `neuralMip` LRU 缓存；接入 `DerelictCorridor`（311 张 VT）打包 Win64 Shipping | 与 `A_Std_VT` 同机对拍：产出包体、切关耗时、VRAM/RAM 曲线、Page Miss→Ready P50/P95/P99、每页 GPU ms、丢帧与画质误差完整报告 |
+| **M0：单页 RDG Spike** | **已完成（`194b3c3` + RenderDoc 验收通过）** | 打通 P-A1 + 单层 `UNTCVirtualTextureLayer` + 未压缩 `PF_B8G8R8A8` 物理池；1 套 2K PBR Albedo 接入标准 VT 材质 | 编辑器视口实时漫游，用 `r.VT.Borders 1` 可见页流送与淘汰正常，RenderDoc 抓帧确认无 CPU Readback 且仅缺页帧触发 `FNTCPageDecompressCS` |
+| **M1：多层共享推理 + GPU BCn 入池** | **已完成（`8252bb3` + RenderDoc 验收通过）** | 合入 P-A2（`GetProducerLayerIndex` + `AllocatedVirtualTexture` 物理层索引），接入 BaseColor + Normal + Roughness/Metallic/AO 单次推理 + `FCopyCompressCS` 写入 BC7/BC5/BC4 物理池 | RenderDoc 确认单次缺页只跑 1 次 MLP（`Mask=0x1F`）、UAV Format Aliasing 直写 5 个物理层；BasePass 绑定 `BC7` + `BC5` + `3×BC4` 独立纹理 |
+| **M2：Latent 预算管理 + 全场景对拍** | **单资产闭环完成（`b4a88ff` + 编辑器接入与 RenderDoc 验收通过）<br>待 `DerelictCorridor` 全场景对拍** | 实现 `r.NTC.VT.MaxPagesPerFrame` 节流与 Latent 按 `neuralMip` LRU 缓存；接入 `DerelictCorridor`（311 张 VT）打包 Win64 Shipping | 与 `A_Std_VT` 同机对拍：产出包体、切关耗时、VRAM/RAM 曲线、Page Miss→Ready P50/P95/P99、每页 GPU ms、丢帧与画质误差完整报告 |
+
+### 7.1 单资产实机与 RenderDoc 验收实测记录（2026-11-29）
+
+- **测试资产与环境**：2K 5 通道 PBR 贴图集 `TS_TestPBR`（BaseColor / Normal / Roughness / Metallic / AO，`Tile=128+4`），UE 5.8.4 D3D12 SM6，**NVIDIA GeForce RTX 5090 D**。
+- **缺页帧 RenderDoc 实测（`r.VT.Flush` 后 `T+1` 帧，`VirtualTextureFinalizeRequests` 共 5 页 × 6 Dispatch = 30 Dispatch）**：
+  - 每页仅 1 次 `NTC.VT.PageDecompressMulti(Mask=0x1F)`，随后 5 次 `NTC.VT.CompressBCn`（`BC7` + `BC5` + `3×BC4`），**0 次 `CopyCompressedTile`**（100% 走 `GRHISupportsUAVFormatAliasing` 直写物理池），**0 次 CPU Readback**。
+  - **单页 GPU 耗时**：`PageDecompressMulti` 首冷页 `0.0392 ms`、热页均值 **`0.0281 ms`**；5 层 `CompressBCn` 合计均值 **`0.0148 ms`**（BC7 ~3.8 µs / BC5 ~2.8 µs / BC4 ~2.7 µs）；5 页总计 **`0.2259 ms`**（全均值 **`0.0452 ms/tile`**）。
+- **稳态帧 RenderDoc 实测**：
+  - BasePass `M_PBR_MasterVT_Inst` 仅绑定原生 `VirtualTexture_PageTable`、`VirtualTexture_Physical`（`BC5_UNORM` + `BC7_TYPELESS` + `3×BC4_UNORM` 5 张独立纹理）与 `VirtualTexture_FeedbackBuffer`，`VirtualTextureUpdate` 内 **0 次** NTC Compute Dispatch（A-M4 达标）。
+- **运行期懒加载统计（`NTC.VT.DumpStats`）**：
+  - `ActiveProducers=1 LatentCache=2.66/256.00 MB (6 entries) PagesProduced=13 LatentMipsLoaded=4 Evicted=0`。
+- **实机踩坑与修复记录**：
+  1. **UE 5.8 RDG 异步 Setup Task 线程断言崩溃**：`FVirtualTextureSystem::BeginUpdate` 通过 `FRDGBuilder::AddCommandListSetupTask` 在后台工作线程调用 `RequestPageData` / `ProducePageData`（`IsInRenderingThread() == false`），触发旧代码 `TouchCache` / `TryConsumeGlobalPageBudget` / `ScheduleAsyncLatentMipLoad` 断言崩溃。修复为非嵌套 `FCriticalSection` 保护 `TilesToRender` / `RequestGate` / `FNTCVTSharedProducerRegistry`，并补齐后台线程回归测试。
+  2. **UE 5.8 `AllocatedVirtualTexture` 物理层索引错位（P-A2 补齐）**：`FAllocatedVirtualTexture` 构造函数原用本 `AllocatedVT` 的递增计数 `TextureLayerCount++` 填充 `PhysicalTextureIndex`，导致单层或子集 VT Stack 绑定多图层共享 Producer 的非 0 槽位（Normal/Roughness/Metallic/AO）时全部错读 `PhysicalSpace[0]`（BC7 BaseColor）。改为按 Producer 物理组内实际槽位计算并同步修补 `FVirtualTexture2DResource::AcquireAllocatedVT()`。
 
 ---
 

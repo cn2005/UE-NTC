@@ -12,8 +12,11 @@
 #include "RenderingThread.h"
 #include "TextureResource.h"
 #include "VT/CopyCompressShader.h"
+#include "VirtualTextureEnum.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+
+EVTRequestPageStatus NTCVTTest_RequestPageOnWorkerThread(const FVirtualTextureProducerHandle& Handle, uint8 LayerMask, uint8 VLevel, uint64 VAddress);
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 	FNTCVTD3D12SmokeTest,
@@ -104,6 +107,39 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 	{
 		TestTrue(TEXT("Slot 0 and Slot 1 share the same ProducerHandle"), Handles[0] == Handles[1]);
 		TestTrue(TEXT("Slot 0 and Slot 2 share the same ProducerHandle"), Handles[0] == Handles[2]);
+
+		// 回归验证 P-A2 完整闭环（AllocatedVirtualTexture.cpp + Texture2D.cpp）：
+		// 单层 AllocatedVT 绑定共享 Producer 的 Slot 0/1/2 时，PhysicalTexture 必须分别映射到 BC7/BC5/BC4，
+		// 而不是全部错读 PhysicalSpace[0]（BC7 BaseColor）。
+		EPixelFormat AllocFormats[3] = { PF_Unknown, PF_Unknown, PF_Unknown };
+		FRHITexture* AllocTextures[3] = { nullptr, nullptr, nullptr };
+		FVirtualTexture2DResource* VTResources[3] = {
+			Layers[0]->GetResource()->GetVirtualTexture2DResource(),
+			Layers[1]->GetResource()->GetVirtualTexture2DResource(),
+			Layers[2]->GetResource()->GetVirtualTexture2DResource()
+		};
+		ENQUEUE_RENDER_COMMAND(NTCVTTestVerifyAllocatedVTFormats)(
+			[VTResources, &AllocFormats, &AllocTextures](FRHICommandListImmediate&)
+			{
+				for (int32 Idx = 0; Idx < 3; ++Idx)
+				{
+					if (IAllocatedVirtualTexture* AllocVT = VTResources[Idx]->AcquireAllocatedVT())
+					{
+						if (FRHITexture* PhysTex = AllocVT->GetPhysicalTexture(0))
+						{
+							AllocTextures[Idx] = PhysTex;
+							AllocFormats[Idx] = PhysTex->GetFormat();
+						}
+					}
+				}
+			});
+		FlushRenderingCommands();
+
+		TestEqual(TEXT("Slot 0 AllocatedVT PhysicalTexture format is BC7 (BaseColor)"), static_cast<int32>(AllocFormats[0]), static_cast<int32>(PF_BC7));
+		TestEqual(TEXT("Slot 1 AllocatedVT PhysicalTexture format is BC5 (Normal)"), static_cast<int32>(AllocFormats[1]), static_cast<int32>(PF_BC5));
+		TestEqual(TEXT("Slot 2 AllocatedVT PhysicalTexture format is BC4 (Roughness)"), static_cast<int32>(AllocFormats[2]), static_cast<int32>(PF_BC4));
+		TestTrue(TEXT("Slot 0 and Slot 1 bind distinct physical pool textures"), AllocTextures[0] != nullptr && AllocTextures[1] != nullptr && AllocTextures[0] != AllocTextures[1]);
+		TestTrue(TEXT("Slot 1 and Slot 2 bind distinct physical pool textures"), AllocTextures[2] != nullptr && AllocTextures[1] != AllocTextures[2]);
 	}
 
 	// 验证运行期统计：仅 1 个共享 Producer，且懒加载模式下仅粗 2 级 Mip 初始常驻（显著小于全 8 级）。
@@ -114,6 +150,47 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 	{
 		TestEqual(TEXT("Lazy mode pins only 2 coarse neural mips initially"), ActiveStats.LatentCacheEntries, 2);
 	}
+
+	// 3b. 回归测试：在后台工作线程（IsInRenderingThread()==false）调用 RequestPageData，
+	// 覆盖 UE 5.8 FVirtualTextureSystem::BeginUpdate 异步 Setup Task 路径：
+	// 先触发异步加载（Pending/Available），等待上传就绪后再次在后台线程请求必走 TouchCache + 全局预算并返回 Available。
+	if (Handles.Num() == 3)
+	{
+		FVirtualTexture2DResource* VTRes0 = Layers[0]->GetResource()->GetVirtualTexture2DResource();
+		const uint8 CoarsestLevel = static_cast<uint8>(FMath::Max<int32>(static_cast<int32>(VTRes0->GetNumMips()) - 1, 0));
+		const EVTRequestPageStatus FirstCoarseStatus = NTCVTTest_RequestPageOnWorkerThread(Handles[0], 0x07u, CoarsestLevel, 0ull);
+		TestTrue(TEXT("First worker-thread RequestPageData on coarsest VT level returns Pending or Available"),
+			FirstCoarseStatus == EVTRequestPageStatus::Pending || FirstCoarseStatus == EVTRequestPageStatus::Available);
+
+		const EVTRequestPageStatus FineStatus = NTCVTTest_RequestPageOnWorkerThread(Handles[0], 0x07u, 0u, 0ull);
+		TestTrue(TEXT("Worker-thread RequestPageData on fine mip returns Pending or Available without crashing"),
+			FineStatus == EVTRequestPageStatus::Pending || FineStatus == EVTRequestPageStatus::Available);
+
+		// 等待后台线程池 GDeflate 解压与渲染线程 RHI 上传完成。
+		FPlatformProcess::Sleep(0.35f);
+		FlushRenderingCommands();
+
+		const EVTRequestPageStatus SecondCoarseStatus = NTCVTTest_RequestPageOnWorkerThread(Handles[0], 0x07u, CoarsestLevel, 0ull);
+		TestEqual(TEXT("Resident worker-thread RequestPageData hits TouchCache/GlobalBudget and returns Available"),
+			static_cast<int32>(SecondCoarseStatus), static_cast<int32>(EVTRequestPageStatus::Available));
+	}
+
+	// 3c. 回归测试：编辑器 PostEditChangeProperty 同步 VirtualTextureStreaming/SRGB/CompressionSettings 与 SlotIndex 钳位。
+#if WITH_EDITOR
+	{
+		UNTCVirtualTextureLayer* EditLayer = NewObject<UNTCVirtualTextureLayer>(GetTransientPackage(), NAME_None, RF_Transient);
+		EditLayer->TextureSet = TextureSet;
+		EditLayer->SlotIndex = 999;
+		EditLayer->VirtualTextureStreaming = false;
+		FPropertyChangedEvent DummyEvent(nullptr);
+		EditLayer->PostEditChangeProperty(DummyEvent);
+		FlushRenderingCommands();
+		TestTrue(TEXT("PostEditChangeProperty enforces VirtualTextureStreaming=true"), EditLayer->VirtualTextureStreaming);
+		TestTrue(TEXT("PostEditChangeProperty clamps out-of-range SlotIndex"), EditLayer->SlotIndex >= 0 && EditLayer->SlotIndex < TextureSet->Channels.Num());
+		EditLayer->ReleaseResource();
+		FlushRenderingCommands();
+	}
+#endif
 
 	// 4. 逐个释放：释放前 2 个后最后一个仍有效，全部释放后 ActiveProducers 与 LatentCache 归零（零泄漏）。
 	Layers[0]->ReleaseResource();

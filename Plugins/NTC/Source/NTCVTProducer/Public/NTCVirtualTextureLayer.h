@@ -60,11 +60,18 @@ public:
 	virtual uint32 GetSurfaceArraySize() const override { return 0; }
 	//~ End UTexture Interface.
 
+	//~ Begin UObject Interface.
+	virtual void PostLoad() override;
+	//~ End UObject Interface.
+
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
 
 private:
+	/** 从关联 UNTCTextureSet 的通道语义同步 VirtualTextureStreaming/SRGB/CompressionSettings，确保拖拽进材质图时采样器类型自动匹配。 */
+	void SyncMetadataFromTextureSet();
+
 	/** 缓存最近一次解析得到的尺寸，供 GetSurfaceWidth/Height 在无 Source 时返回准确值。 */
 	UPROPERTY(Transient)
 	int32 CachedWidth = 0;
