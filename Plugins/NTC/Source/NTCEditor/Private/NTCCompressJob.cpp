@@ -230,11 +230,7 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 		{
 			continue;
 		}
-		if (Slot.Source->VirtualTextureStreaming)
-		{
-			Error = FString::Printf(TEXT("%s uses Virtual Texture Streaming. v1 On-Load decodes regular UTexture2D and cannot bind to VT samplers."), *Slot.Source->GetName());
-			return false;
-		}
+		// L0 UNTCTextureSet 同时服务 v1 On-Load 与方案 A VT Page Producer，允许压缩启用了 VirtualTextureStreaming 的源图（只读 CPU Source）。
 		if (Slot.Source->Source.GetNumMips() <= 0 || Slot.Source->Source.GetSizeX() <= 0)
 		{
 			Error = FString::Printf(TEXT("%s has no CPU-readable source. Render targets and procedural textures cannot be trained."), *Slot.Source->GetName());
@@ -266,11 +262,7 @@ bool PrepareRequest(UNTCTextureSet* TextureSet, FNTCCompressRequest& Request, FS
 		{
 			continue;
 		}
-		if (Slot.Source->VirtualTextureStreaming)
-		{
-			Error = FString::Printf(TEXT("%s uses Virtual Texture Streaming. v1 On-Load decodes regular UTexture2D and cannot bind to VT samplers."), *Slot.Source->GetName());
-			return false;
-		}
+		// L0 UNTCTextureSet 同时服务 v1 On-Load 与方案 A VT Page Producer，允许压缩启用了 VirtualTextureStreaming 的源图（只读 CPU Source）。
 		if (Slot.Source->Source.GetNumMips() <= 0 || Slot.Source->Source.GetSizeX() <= 0)
 		{
 			Error = FString::Printf(TEXT("%s has no CPU-readable source."), *Slot.Source->GetName());

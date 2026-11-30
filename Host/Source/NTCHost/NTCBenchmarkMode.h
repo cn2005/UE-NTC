@@ -84,6 +84,45 @@ struct FNTCBenchmarkRecord
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
 	double VramBudgetMB = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	int32 VTActiveProducers = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatentLruMB = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatentVramMB = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTWeightsVramMB = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTPayloadRamMB = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	int64 VTPagesProduced = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	int64 VTPendingResponses = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	int64 VTSaturatedResponses = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	int32 VTLatencySamples = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatencyP50Ms = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatencyP95Ms = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatencyP99Ms = 0.0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "NTC|Benchmark")
+	double VTLatencyMaxMs = 0.0;
 };
 
 /**

@@ -3,6 +3,7 @@
 #include "NTCBenchmarkMode.h"
 
 #include "NTCSubsystem.h"
+#include "NTCVTProducerModule.h"
 
 #include "Components/InputComponent.h"
 #include "Engine/Canvas.h"
@@ -48,6 +49,24 @@ const TCHAR* PhaseToString(const ENTCBenchmarkPhase Phase)
 	case ENTCBenchmarkPhase::Settling:   return TEXT("SETTLING");
 	default:                             return TEXT("IDLE");
 	}
+}
+
+void FillPlanAVTStats(FNTCBenchmarkRecord& Record)
+{
+	const FNTCVTRuntimeStats VTStats = FNTCVTProducerModule::GetRuntimeStats();
+	Record.VTActiveProducers = VTStats.ActiveProducers;
+	Record.VTLatentLruMB = static_cast<double>(VTStats.LatentCacheResidentBytes) * BytesToMB;
+	Record.VTLatentVramMB = static_cast<double>(VTStats.LatentAllocatedVRAMBytes) * BytesToMB;
+	Record.VTWeightsVramMB = static_cast<double>(VTStats.WeightsAllocatedVRAMBytes) * BytesToMB;
+	Record.VTPayloadRamMB = static_cast<double>(VTStats.CompressedPayloadRAMBytes) * BytesToMB;
+	Record.VTPagesProduced = static_cast<int64>(VTStats.PagesProducedTotal);
+	Record.VTPendingResponses = static_cast<int64>(VTStats.PendingResponsesTotal);
+	Record.VTSaturatedResponses = static_cast<int64>(VTStats.SaturatedResponsesTotal);
+	Record.VTLatencySamples = VTStats.LatencySampleCount;
+	Record.VTLatencyP50Ms = VTStats.PageLatencyP50Ms;
+	Record.VTLatencyP95Ms = VTStats.PageLatencyP95Ms;
+	Record.VTLatencyP99Ms = VTStats.PageLatencyP99Ms;
+	Record.VTLatencyMaxMs = VTStats.PageLatencyMaxMs;
 }
 
 } // namespace
@@ -187,6 +206,7 @@ void UNTCBenchmarkGameInstance::BeginLevelSwitch(const FString& InTag, const FSt
 			Sub->ResetRuntimeStats();
 		}
 	}
+	FNTCVTProducerModule::ResetRuntimeStats();
 
 	double BaseRam = 0.0;
 	double BaseVram = 0.0;
@@ -267,6 +287,7 @@ void UNTCBenchmarkGameInstance::SampleIntoActiveRecord(const float DeltaTimeSec)
 			ActiveRecord.TotalUploadMs = Stats.TotalUploadMs;
 		}
 	}
+	FillPlanAVTStats(ActiveRecord);
 }
 
 bool UNTCBenchmarkGameInstance::HandleTick(const float DeltaTime)
@@ -351,6 +372,7 @@ FString UNTCBenchmarkGameInstance::RecordManualSnapshot(const FString& InTag)
 			Snap.TotalUploadMs = Stats.TotalUploadMs;
 		}
 	}
+	FillPlanAVTStats(Snap);
 
 	FString CsvPath;
 	AppendRecordToCsv(Snap, CsvPath);
@@ -362,22 +384,25 @@ bool UNTCBenchmarkGameInstance::AppendRecordToCsv(const FNTCBenchmarkRecord& R, 
 {
 	const FString Dir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("NTCBenchmark"));
 	IFileManager::Get().MakeDirectory(*Dir, true);
-	OutPath = FPaths::Combine(Dir, TEXT("benchmark_results.csv"));
+	OutPath = FPaths::Combine(Dir, TEXT("benchmark_results_v2.csv"));
 
 	const bool bExists = FPaths::FileExists(OutPath);
 	FString Content;
 	if (!bExists)
 	{
-		Content += TEXT("Timestamp,Tag,TargetLevel,WarmedUp,WarmupMs,MapLoadMs,FirstFrameTotalMs,MaxFrameTimeMs,DecodedSets,DecodedTextures,DecodeMs,UploadMs,BaseRamMB,PeakRamMB,SteadyRamMB,DeltaPeakRamMB,BaseVramMB,PeakVramMB,SteadyVramMB,DeltaPeakVramMB,VramBudgetMB\n");
+		Content += TEXT("Timestamp,Tag,TargetLevel,WarmedUp,WarmupMs,MapLoadMs,FirstFrameTotalMs,MaxFrameTimeMs,DecodedSets,DecodedTextures,DecodeMs,UploadMs,BaseRamMB,PeakRamMB,SteadyRamMB,DeltaPeakRamMB,BaseVramMB,PeakVramMB,SteadyVramMB,DeltaPeakVramMB,VramBudgetMB,VTProducers,VTLatentLruMB,VTLatentVramMB,VTWeightsVramMB,VTPayloadRamMB,VTPagesProduced,VTPending,VTSaturated,VTLatencySamples,VTLatencyP50Ms,VTLatencyP95Ms,VTLatencyP99Ms,VTLatencyMaxMs\n");
 	}
 	Content += FString::Printf(
-		TEXT("%s,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n"),
+		TEXT("%s,%s,%s,%d,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%.2f,%.2f,%.2f,%.2f,%lld,%lld,%lld,%d,%.2f,%.2f,%.2f,%.2f\n"),
 		*R.Timestamp, *R.Tag, *R.TargetLevel, R.bWarmedUp ? 1 : 0, R.WarmupMs,
 		R.MapLoadMs, R.FirstFrameTotalMs, R.MaxFrameTimeMs,
 		R.DecodedSetCount, R.DecodedTextureCount, R.TotalDecodeMs, R.TotalUploadMs,
 		R.BaselineRamMB, R.PeakRamMB, R.SteadyRamMB, R.PeakRamMB - R.BaselineRamMB,
 		R.BaselineVramMB, R.PeakVramMB, R.SteadyVramMB, R.PeakVramMB - R.BaselineVramMB,
-		R.VramBudgetMB);
+		R.VramBudgetMB,
+		R.VTActiveProducers, R.VTLatentLruMB, R.VTLatentVramMB, R.VTWeightsVramMB, R.VTPayloadRamMB,
+		R.VTPagesProduced, R.VTPendingResponses, R.VTSaturatedResponses,
+		R.VTLatencySamples, R.VTLatencyP50Ms, R.VTLatencyP95Ms, R.VTLatencyP99Ms, R.VTLatencyMaxMs);
 
 	return FFileHelper::SaveStringToFile(
 		Content, *OutPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM, &IFileManager::Get(), FILEWRITE_Append);
@@ -427,11 +452,12 @@ void ANTCBenchmarkHUD::DrawHUD()
 	}
 
 	const bool bShowToast = (FPlatformTime::Seconds() < ToastExpireTime && !ToastMessage.IsEmpty());
+	const FNTCVTRuntimeStats VTStats = FNTCVTProducerModule::GetRuntimeStats();
 	const float BoxX = 20.f;
 	const float BoxY = 20.f;
-	const float BoxW = 780.f;
+	const float BoxW = 920.f;
 	const float LineH = 22.f;
-	const int32 Lines = bShowToast ? 7 : 6;
+	const int32 Lines = bShowToast ? 8 : 7;
 	const float BoxH = 18.f + Lines * LineH;
 	DrawRect(FLinearColor(0.f, 0.f, 0.f, 0.72f), BoxX, BoxY, BoxW, BoxH);
 
@@ -449,9 +475,19 @@ void ANTCBenchmarkHUD::DrawHUD()
 		FLinearColor(0.55f, 0.9f, 1.f), X, Y, Font);
 	Y += LineH;
 
-	DrawText(FString::Printf(TEXT("NTC: %d sets / %d tex | decode=%.2f ms | upload=%.2f ms | total=%.2f ms"),
-		Stats.DecodedSetCount, Stats.DecodedTextureCount, Stats.TotalDecodeMs, Stats.TotalUploadMs, Stats.TotalDecodeMs + Stats.TotalUploadMs),
+	DrawText(FString::Printf(TEXT("NTC OnLoad: %d sets / %d tex | decode=%.2f ms | upload=%.2f ms"),
+		Stats.DecodedSetCount, Stats.DecodedTextureCount, Stats.TotalDecodeMs, Stats.TotalUploadMs),
 		FLinearColor(0.4f, 0.95f, 0.6f), X, Y, Font);
+	Y += LineH;
+
+	DrawText(FString::Printf(TEXT("PlanA VT: Prod=%d | LatentVRAM=%.1fMB (LRU=%.1fMB) | PayloadRAM=%.1fMB | Pages=%llu | P50/95/99=%.1f/%.1f/%.1fms"),
+		VTStats.ActiveProducers,
+		static_cast<double>(VTStats.LatentAllocatedVRAMBytes) * BytesToMB,
+		static_cast<double>(VTStats.LatentCacheResidentBytes) * BytesToMB,
+		static_cast<double>(VTStats.CompressedPayloadRAMBytes) * BytesToMB,
+		VTStats.PagesProducedTotal,
+		VTStats.PageLatencyP50Ms, VTStats.PageLatencyP95Ms, VTStats.PageLatencyP99Ms),
+		FLinearColor(0.45f, 0.95f, 0.9f), X, Y, Font);
 	Y += LineH;
 
 	DrawText(FString::Printf(TEXT("RAM (MB): Cur=%.1f | WindowPeak=%.1f (Delta=+%.1f)"),

@@ -14,7 +14,8 @@ public class NTCHost : ModuleRules
 			"CoreUObject",
 			"Engine",
 			"InputCore",
-			"NTC"
+			"NTC",
+			"NTCVTProducer"
 		});
 
 		if (Target.Platform == UnrealTargetPlatform.Win64)
