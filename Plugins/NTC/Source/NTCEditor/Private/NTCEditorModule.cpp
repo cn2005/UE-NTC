@@ -5,6 +5,7 @@
 #include "NTCLog.h"
 #include "NTCMaterialBinding.h"
 #include "NTCTextureSet.h"
+#include "NTCVirtualTextureLayer.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Modules/ModuleManager.h"
@@ -65,6 +66,17 @@ private:
 		for (const FAssetData& Asset : TextureSetAssets)
 		{
 			AllowedReferencers.Add(Asset.PackageName);
+		}
+
+		// 方案 A：将所有 UNTCVirtualTextureLayer 代理包加入白名单，确保其与 TextureSet 同享源图剥离规则。
+		FARFilter VTLayerFilter;
+		VTLayerFilter.ClassPaths.Add(UNTCVirtualTextureLayer::StaticClass()->GetClassPathName());
+		VTLayerFilter.bRecursiveClasses = true;
+		TArray<FAssetData> VTLayerAssets;
+		Registry.GetAssets(VTLayerFilter, VTLayerAssets);
+		for (const FAssetData& LayerAsset : VTLayerAssets)
+		{
+			AllowedReferencers.Add(LayerAsset.PackageName);
 		}
 
 		FARFilter BindingFilter;

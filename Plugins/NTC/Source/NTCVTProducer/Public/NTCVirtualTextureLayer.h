@@ -30,12 +30,16 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture", meta = (ClampMin = "0", ClampMax = "11"))
 	int32 SlotIndex = 0;
 
-	/** 虚拟页有效像素尺寸（典型 128）。 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture", meta = (ClampMin = "64", ClampMax = "512"))
+	/** 是否自动跟随项目 VT 瓦片规格（r.VT.TileSize / r.VT.TileBorderSize），确保与同材质栈原生 SVT 同规格不触发 AllocateVTStack 断言。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture")
+	bool bUseProjectVTTileSettings = true;
+
+	/** 自定义虚拟页有效像素尺寸（仅在 bUseProjectVTTileSettings=false 时生效，典型 128）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture", meta = (ClampMin = "64", ClampMax = "512", EditCondition = "!bUseProjectVTTileSettings"))
 	int32 TileSize = 128;
 
-	/** 虚拟页四周边界像素数（典型 4，用于硬件双线性/各向异性过滤跨页无接缝）。 */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture", meta = (ClampMin = "0", ClampMax = "16"))
+	/** 自定义虚拟页四周边界像素数（仅在 bUseProjectVTTileSettings=false 时生效，典型 4）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "NTC|VirtualTexture", meta = (ClampMin = "0", ClampMax = "16", EditCondition = "!bUseProjectVTTileSettings"))
 	int32 TileBorderSize = 4;
 
 	/** 越界 Border 像素是否按周期 Wrap（无缝贴图推荐 true，非无缝贴图设 false 走 Clamp）。 */

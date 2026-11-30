@@ -25,8 +25,8 @@ TAutoConsoleVariable<int32> CVarNTCVTEnable(
 
 TAutoConsoleVariable<int32> CVarNTCVTMaxPagesPerFrame(
 	TEXT("r.NTC.VT.MaxPagesPerFrame"),
-	8,
-	TEXT("Maximum NTC virtual texture pages produced per frame before returning Saturated."),
+	32,
+	TEXT("Maximum NTC virtual texture page requests produced per frame before returning Saturated."),
 	ECVF_Default);
 
 TAutoConsoleVariable<int32> CVarNTCVTLatentCacheMB(

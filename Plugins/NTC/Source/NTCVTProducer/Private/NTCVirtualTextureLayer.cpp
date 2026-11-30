@@ -25,8 +25,14 @@ constexpr int32 kPinnedCoarseMipCount = 2;
 
 bool IsSlotNormalSemantic(const FNTCVTTextureSlotMeta& Slot)
 {
+	FString BaseKey = Slot.Name;
+	int32 HashIdx = INDEX_NONE;
+	if (BaseKey.FindChar(TEXT('#'), HashIdx))
+	{
+		BaseKey.LeftInline(HashIdx);
+	}
 	ENTCChannelSemantic Parsed = ENTCChannelSemantic::Albedo;
-	return NTCTryParseSemantic(Slot.Name, Parsed) && Parsed == ENTCChannelSemantic::Normal;
+	return NTCTryParseSemantic(BaseKey, Parsed) && Parsed == ENTCChannelSemantic::Normal;
 }
 
 /**
@@ -292,8 +298,12 @@ FTextureResource* UNTCVirtualTextureLayer::CreateResource()
 		CompressionSettings = LayerDescs[SlotIndex].bSRGB ? TC_Default : TC_Masks;
 	}
 
-	const uint32 FinalTileSize = FVirtualTextureBuildSettings::ClampAndAlignTileSize(TileSize);
-	const uint32 FinalBorderSize = FVirtualTextureBuildSettings::ClampAndAlignTileBorderSize(TileBorderSize);
+	FVirtualTextureBuildSettings DefaultVTSettings;
+	DefaultVTSettings.Init();
+	const int32 RequestedTileSize = bUseProjectVTTileSettings ? DefaultVTSettings.TileSize : TileSize;
+	const int32 RequestedBorderSize = bUseProjectVTTileSettings ? DefaultVTSettings.TileBorderSize : TileBorderSize;
+	const uint32 FinalTileSize = FVirtualTextureBuildSettings::ClampAndAlignTileSize(RequestedTileSize);
+	const uint32 FinalBorderSize = FVirtualTextureBuildSettings::ClampAndAlignTileBorderSize(RequestedBorderSize);
 
 	UE_LOG(LogNTCVT, Display,
 		TEXT("Asset=%s Phase=CreateResource Slot=%d/%d (%s) %dx%d Mips=%d Latent=%dx%dx%d(%d mips,PinnedFrom=%d) Tile=%u+%u PoolFmt=%s sRGB=%d"),

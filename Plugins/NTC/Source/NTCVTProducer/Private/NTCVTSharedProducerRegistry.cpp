@@ -210,7 +210,9 @@ FVirtualTextureProducerHandle FNTCVTSharedProducerRegistry::AcquireOrCreate(
 		Entry->WeightsBufferRHI,
 		FRHIViewDesc::CreateBufferSRV().SetType(FRHIViewDesc::EBufferType::Raw));
 
-	// 3. 注册单个多图层 Producer（NumPhysicalGroups=1，所有槽位同物理组同步缺页、同步淘汰）。
+	// 3. 注册单个多图层 Producer：每层独立 PhysicalGroup（NumPhysicalGroups=NumLayers），
+	// 使全场景所有 Producer 的图层汇聚到全引擎仅有的 3 个单层物理池（BC7/BC5/BC4），避免多格式组合导致物理池显存爆炸；
+	// 同帧同页的多层缺页请求由 FNTCVirtualTextureFinalizer 按 (VLevel, VAddress) 合并，仍只执行 1 次 MLP 推理。
 	const int32 NumLayers = FMath::Min(Layers.Num(), FNTCVTLayerLayout::MaxLayersPerProducer);
 
 	FVTProducerDescription ProducerDesc;
@@ -226,7 +228,7 @@ FVirtualTextureProducerHandle FNTCVTSharedProducerRegistry::AcquireOrCreate(
 	ProducerDesc.DepthInTiles = 1u;
 	ProducerDesc.MaxLevel = MaxLevel;
 	ProducerDesc.NumTextureLayers = NumLayers;
-	ProducerDesc.NumPhysicalGroups = 1;
+	ProducerDesc.NumPhysicalGroups = NumLayers;
 	for (int32 LayerIdx = 0; LayerIdx < NumLayers; ++LayerIdx)
 	{
 		ProducerDesc.LayerFormat[LayerIdx] = Layers[LayerIdx].PhysicalFormat;
@@ -234,7 +236,7 @@ FVirtualTextureProducerHandle FNTCVTSharedProducerRegistry::AcquireOrCreate(
 			? FLinearColor(0.5f, 0.5f, 1.0f, 1.0f)
 			: FLinearColor::Black;
 		ProducerDesc.bIsLayerSRGB[LayerIdx] = Layers[LayerIdx].bSRGB;
-		ProducerDesc.PhysicalGroupIndex[LayerIdx] = 0;
+		ProducerDesc.PhysicalGroupIndex[LayerIdx] = static_cast<uint8>(LayerIdx);
 	}
 	ProducerDesc.Priority = EVTProducerPriority::Normal;
 

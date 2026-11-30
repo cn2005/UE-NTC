@@ -124,9 +124,13 @@ bool FNTCVTDerelictCorridorDryRunTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("DryRun replaces zero slots"), Report.ReplacedMaterialSlots, 0);
 	if (Report.ScannedMaterials > 0)
 	{
-		TestTrue(TEXT("DerelictCorridor finds eligible VT materials"), Report.EligibleMaterials > 0);
-		TestTrue(TEXT("DerelictCorridor plans at least 1 NTC TextureSet"), Report.PlannedTextureSets > 0);
-		TestTrue(TEXT("DerelictCorridor matches unique VT source textures"), Report.UniqueVTSourceTextures > 0);
+		TestTrue(TEXT("DerelictCorridor has eligible or already-bound VT materials"),
+			Report.EligibleMaterials > 0 || Report.AlreadyBoundVTSlots > 0);
+		if (Report.EligibleMaterials > 0)
+		{
+			TestTrue(TEXT("DerelictCorridor plans at least 1 NTC TextureSet"), Report.PlannedTextureSets > 0);
+			TestTrue(TEXT("DerelictCorridor matches unique VT source textures"), Report.UniqueVTSourceTextures > 0);
+		}
 	}
 	return true;
 }

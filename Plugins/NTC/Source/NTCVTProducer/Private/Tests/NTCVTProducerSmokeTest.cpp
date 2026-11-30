@@ -68,6 +68,9 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Fine mip 0 produced >= 1 slice"), FineMip0Slices.Num() > 0);
 	}
 
+	// 记录测试前基线（同进程前置编辑器测试可能已加载场景中的其它 VTL 资产），以增量与回落验证零泄漏。
+	const FNTCVTRuntimeStats BaselineStats = FNTCVTProducerModule::GetRuntimeStats();
+
 	TArray<UNTCVirtualTextureLayer*> Layers;
 	TArray<FVirtualTextureProducerHandle> Handles;
 	for (int32 Slot = 0; Slot < 3; ++Slot)
@@ -142,16 +145,16 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Slot 1 and Slot 2 bind distinct physical pool textures"), AllocTextures[2] != nullptr && AllocTextures[1] != AllocTextures[2]);
 	}
 
-	// 验证运行期统计：仅 1 个共享 Producer，VRAM/RAM 拆分账本非零且满足 实际全链 VRAM >= 逻辑 LRU 驻留。
+	// 验证运行期统计：仅新增 1 个共享 Producer，VRAM/RAM 拆分账本严格增加且满足 实际全链 VRAM >= 逻辑 LRU 驻留。
 	const FNTCVTRuntimeStats ActiveStats = FNTCVTProducerModule::GetRuntimeStats();
-	TestEqual(TEXT("ActiveProducers == 1 for 3 shared slots"), ActiveStats.ActiveProducers, 1);
-	TestTrue(TEXT("LatentCacheResidentBytes > 0"), ActiveStats.LatentCacheResidentBytes > 0);
+	TestEqual(TEXT("ActiveProducers == Baseline + 1 for 3 shared slots"), ActiveStats.ActiveProducers, BaselineStats.ActiveProducers + 1);
+	TestTrue(TEXT("LatentCacheResidentBytes increased"), ActiveStats.LatentCacheResidentBytes > BaselineStats.LatentCacheResidentBytes);
 	TestTrue(TEXT("LatentAllocatedVRAMBytes >= LatentCacheResidentBytes"), ActiveStats.LatentAllocatedVRAMBytes >= ActiveStats.LatentCacheResidentBytes);
-	TestTrue(TEXT("WeightsAllocatedVRAMBytes > 0"), ActiveStats.WeightsAllocatedVRAMBytes > 0);
+	TestTrue(TEXT("WeightsAllocatedVRAMBytes increased"), ActiveStats.WeightsAllocatedVRAMBytes > BaselineStats.WeightsAllocatedVRAMBytes);
 	if (FNTCVTProducerModule::UseLazyLatentStreaming())
 	{
-		TestEqual(TEXT("Lazy mode pins only 2 coarse neural mips initially"), ActiveStats.LatentCacheEntries, 2);
-		TestTrue(TEXT("Lazy mode keeps CompressedPayloadRAMBytes > 0"), ActiveStats.CompressedPayloadRAMBytes > 0);
+		TestEqual(TEXT("Lazy mode pins only 2 coarse neural mips initially"), ActiveStats.LatentCacheEntries, BaselineStats.LatentCacheEntries + 2);
+		TestTrue(TEXT("Lazy mode increases CompressedPayloadRAMBytes"), ActiveStats.CompressedPayloadRAMBytes > BaselineStats.CompressedPayloadRAMBytes);
 	}
 
 	// 3b. 回归测试：在后台工作线程（IsInRenderingThread()==false）调用 RequestPageData，
@@ -211,12 +214,12 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 	FlushRenderingCommands();
 
 	const FNTCVTRuntimeStats AfterReleaseStats = FNTCVTProducerModule::GetRuntimeStats();
-	TestEqual(TEXT("ActiveProducers == 0 after all layers released"), AfterReleaseStats.ActiveProducers, 0);
-	TestEqual(TEXT("LatentCacheResidentBytes == 0 after release"), AfterReleaseStats.LatentCacheResidentBytes, 0ll);
-	TestEqual(TEXT("LatentCacheEntries == 0 after release"), AfterReleaseStats.LatentCacheEntries, 0);
-	TestEqual(TEXT("LatentAllocatedVRAMBytes == 0 after release"), AfterReleaseStats.LatentAllocatedVRAMBytes, 0ll);
-	TestEqual(TEXT("WeightsAllocatedVRAMBytes == 0 after release"), AfterReleaseStats.WeightsAllocatedVRAMBytes, 0ll);
-	TestEqual(TEXT("CompressedPayloadRAMBytes == 0 after release"), AfterReleaseStats.CompressedPayloadRAMBytes, 0ll);
+	TestEqual(TEXT("ActiveProducers returns to baseline after all layers released"), AfterReleaseStats.ActiveProducers, BaselineStats.ActiveProducers);
+	TestEqual(TEXT("LatentCacheResidentBytes returns to baseline after release"), AfterReleaseStats.LatentCacheResidentBytes, BaselineStats.LatentCacheResidentBytes);
+	TestEqual(TEXT("LatentCacheEntries returns to baseline after release"), AfterReleaseStats.LatentCacheEntries, BaselineStats.LatentCacheEntries);
+	TestEqual(TEXT("LatentAllocatedVRAMBytes returns to baseline after release"), AfterReleaseStats.LatentAllocatedVRAMBytes, BaselineStats.LatentAllocatedVRAMBytes);
+	TestEqual(TEXT("WeightsAllocatedVRAMBytes returns to baseline after release"), AfterReleaseStats.WeightsAllocatedVRAMBytes, BaselineStats.WeightsAllocatedVRAMBytes);
+	TestEqual(TEXT("CompressedPayloadRAMBytes returns to baseline after release"), AfterReleaseStats.CompressedPayloadRAMBytes, BaselineStats.CompressedPayloadRAMBytes);
 	FNTCVTProducerModule::ResetRuntimeStats();
 	return true;
 }

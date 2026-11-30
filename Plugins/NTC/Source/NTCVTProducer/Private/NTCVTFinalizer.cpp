@@ -70,7 +70,33 @@ void FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder& GraphBuilder)
 
 	const int32 NumLayers = FMath::Min(Layers.Num(), FNTCVTLayerLayout::MaxLayersPerProducer);
 
-	for (const FTileEntry& Tile : LocalTiles)
+	// 合并同帧内同一虚拟页 (VLevel, VAddress) 来自不同 PhysicalGroup 的缺页请求，确保每页仅执行 1 次 MLP 推理。
+	TArray<FTileEntry> MergedTiles;
+	MergedTiles.Reserve(LocalTiles.Num());
+	TMap<TPair<uint8, uint64>, int32> TileIndexMap;
+	for (const FTileEntry& RawTile : LocalTiles)
+	{
+		const TPair<uint8, uint64> Key(RawTile.VLevel, RawTile.VAddress);
+		if (const int32* ExistingIdx = TileIndexMap.Find(Key))
+		{
+			FTileEntry& Merged = MergedTiles[*ExistingIdx];
+			Merged.LayerMask |= RawTile.LayerMask;
+			for (int32 LayerIdx = 0; LayerIdx < NumLayers; ++LayerIdx)
+			{
+				if ((RawTile.LayerMask & (1u << LayerIdx)) != 0u && RawTile.Targets[LayerIdx].PooledRenderTarget != nullptr)
+				{
+					Merged.Targets[LayerIdx] = RawTile.Targets[LayerIdx];
+				}
+			}
+		}
+		else
+		{
+			TileIndexMap.Add(Key, MergedTiles.Num());
+			MergedTiles.Add(RawTile);
+		}
+	}
+
+	for (const FTileEntry& Tile : MergedTiles)
 	{
 		const uint8 ActiveMask = FNTCVTLayerLayout::ClampLayerMask(NumLayers, Tile.LayerMask);
 		if (ActiveMask == 0u)
