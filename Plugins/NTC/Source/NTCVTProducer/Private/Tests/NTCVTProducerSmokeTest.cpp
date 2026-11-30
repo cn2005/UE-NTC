@@ -142,13 +142,16 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Slot 1 and Slot 2 bind distinct physical pool textures"), AllocTextures[2] != nullptr && AllocTextures[1] != AllocTextures[2]);
 	}
 
-	// 验证运行期统计：仅 1 个共享 Producer，且懒加载模式下仅粗 2 级 Mip 初始常驻（显著小于全 8 级）。
+	// 验证运行期统计：仅 1 个共享 Producer，VRAM/RAM 拆分账本非零且满足 实际全链 VRAM >= 逻辑 LRU 驻留。
 	const FNTCVTRuntimeStats ActiveStats = FNTCVTProducerModule::GetRuntimeStats();
 	TestEqual(TEXT("ActiveProducers == 1 for 3 shared slots"), ActiveStats.ActiveProducers, 1);
 	TestTrue(TEXT("LatentCacheResidentBytes > 0"), ActiveStats.LatentCacheResidentBytes > 0);
+	TestTrue(TEXT("LatentAllocatedVRAMBytes >= LatentCacheResidentBytes"), ActiveStats.LatentAllocatedVRAMBytes >= ActiveStats.LatentCacheResidentBytes);
+	TestTrue(TEXT("WeightsAllocatedVRAMBytes > 0"), ActiveStats.WeightsAllocatedVRAMBytes > 0);
 	if (FNTCVTProducerModule::UseLazyLatentStreaming())
 	{
 		TestEqual(TEXT("Lazy mode pins only 2 coarse neural mips initially"), ActiveStats.LatentCacheEntries, 2);
+		TestTrue(TEXT("Lazy mode keeps CompressedPayloadRAMBytes > 0"), ActiveStats.CompressedPayloadRAMBytes > 0);
 	}
 
 	// 3b. 回归测试：在后台工作线程（IsInRenderingThread()==false）调用 RequestPageData，
@@ -211,6 +214,10 @@ bool FNTCVTD3D12SmokeTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("ActiveProducers == 0 after all layers released"), AfterReleaseStats.ActiveProducers, 0);
 	TestEqual(TEXT("LatentCacheResidentBytes == 0 after release"), AfterReleaseStats.LatentCacheResidentBytes, 0ll);
 	TestEqual(TEXT("LatentCacheEntries == 0 after release"), AfterReleaseStats.LatentCacheEntries, 0);
+	TestEqual(TEXT("LatentAllocatedVRAMBytes == 0 after release"), AfterReleaseStats.LatentAllocatedVRAMBytes, 0ll);
+	TestEqual(TEXT("WeightsAllocatedVRAMBytes == 0 after release"), AfterReleaseStats.WeightsAllocatedVRAMBytes, 0ll);
+	TestEqual(TEXT("CompressedPayloadRAMBytes == 0 after release"), AfterReleaseStats.CompressedPayloadRAMBytes, 0ll);
+	FNTCVTProducerModule::ResetRuntimeStats();
 	return true;
 }
 

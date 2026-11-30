@@ -62,6 +62,7 @@ public:
 	virtual void Finalize(FRDGBuilder& GraphBuilder) override;
 
 private:
+	uint64 ProducerId = 0;
 	FVTProducerDescription ProducerDesc;
 	FNTCVTShaderConstants Constants;
 	FShaderResourceViewRHIRef LatentSRV;

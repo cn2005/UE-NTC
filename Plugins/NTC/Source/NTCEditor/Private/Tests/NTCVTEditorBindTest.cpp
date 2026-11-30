@@ -41,6 +41,7 @@ bool FNTCVTEditorBindTest::RunTest(const FString& Parameters)
 		TestEqual(*FString::Printf(TEXT("Layer %d SlotIndex"), Idx), FirstPass[Idx]->SlotIndex, Idx);
 		TestEqual(*FString::Printf(TEXT("Layer %d TextureSet"), Idx), FirstPass[Idx]->TextureSet.Get(), TextureSet);
 		TestEqual(*FString::Printf(TEXT("Layer %d GetMaterialType"), Idx), FirstPass[Idx]->GetMaterialType(), MCT_TextureVirtual);
+		TestNull(*FString::Printf(TEXT("Layer %d FallbackSourceVT defaults to null to prevent Cook leak"), Idx), FirstPass[Idx]->FallbackSourceVT.Get());
 		TestTrue(*FString::Printf(TEXT("Layer %d GetSurfaceWidth > 0"), Idx), FirstPass[Idx]->GetSurfaceWidth() > 0.0f);
 		TestTrue(*FString::Printf(TEXT("Layer %d GetSurfaceHeight > 0"), Idx), FirstPass[Idx]->GetSurfaceHeight() > 0.0f);
 		TestEqual(*FString::Printf(TEXT("Layer %d GetSurfaceDepth == 0"), Idx), FirstPass[Idx]->GetSurfaceDepth(), 0.0f);

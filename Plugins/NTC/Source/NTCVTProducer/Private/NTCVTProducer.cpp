@@ -76,6 +76,8 @@ FVTRequestPageResult FNTCVirtualTextureProducer::RequestPageData(
 	// Inference.hlsli:230-233 同时采样 neuralMip 与 neuralMip+1 两级 Latent，需确保两者均已驻留。
 	const int32 NeuralMipB = FMath::Min(NeuralMipA + 1, LatentMipCount - 1);
 
+	FNTCVTSharedProducerRegistry::Get().RecordPageMiss(ProducerId, vLevel, vAddress);
+
 	bool bReadyA = false;
 	bool bReadyB = true;
 	bool bScheduleA = false;
@@ -119,10 +121,26 @@ FVTRequestPageResult FNTCVirtualTextureProducer::RequestPageData(
 	}
 	if (!bReadyA)
 	{
+		if (StatusA == EVTRequestPageStatus::Pending)
+		{
+			FNTCVTSharedProducerRegistry::Get().RecordPendingResponse();
+		}
+		else if (StatusA == EVTRequestPageStatus::Saturated)
+		{
+			FNTCVTSharedProducerRegistry::Get().RecordSaturatedResponse();
+		}
 		return FVTRequestPageResult(StatusA, 0u);
 	}
 	if (!bReadyB)
 	{
+		if (StatusB == EVTRequestPageStatus::Pending)
+		{
+			FNTCVTSharedProducerRegistry::Get().RecordPendingResponse();
+		}
+		else if (StatusB == EVTRequestPageStatus::Saturated)
+		{
+			FNTCVTSharedProducerRegistry::Get().RecordSaturatedResponse();
+		}
 		return FVTRequestPageResult(StatusB, 0u);
 	}
 
@@ -135,6 +153,7 @@ FVTRequestPageResult FNTCVirtualTextureProducer::RequestPageData(
 
 	if (!FNTCVTSharedProducerRegistry::Get().TryConsumeGlobalPageBudget(CurrentFrame, MaxPagesPerFrame))
 	{
+		FNTCVTSharedProducerRegistry::Get().RecordSaturatedResponse();
 		return FVTRequestPageResult(EVTRequestPageStatus::Saturated, 0u);
 	}
 
@@ -143,6 +162,14 @@ FVTRequestPageResult FNTCVirtualTextureProducer::RequestPageData(
 	{
 		FScopeLock Lock(&GateMutex);
 		Status = RequestGate.EvaluateRequest(vLevel, NeuralMipA, bUnusedSchedule);
+	}
+	if (Status == EVTRequestPageStatus::Pending)
+	{
+		FNTCVTSharedProducerRegistry::Get().RecordPendingResponse();
+	}
+	else if (Status == EVTRequestPageStatus::Saturated)
+	{
+		FNTCVTSharedProducerRegistry::Get().RecordSaturatedResponse();
 	}
 	return FVTRequestPageResult(Status, 0u);
 }

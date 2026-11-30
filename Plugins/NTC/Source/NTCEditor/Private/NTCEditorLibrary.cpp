@@ -2,10 +2,12 @@
 
 #include "NTCBindFolder.h"
 #include "NTCCompressJob.h"
+#include "NTCDeveloperSettings.h"
 #include "NTCLog.h"
 #include "NTCMaterialBinding.h"
 #include "NTCSemantic.h"
 #include "NTCTextureSet.h"
+#include "NTCVTBatchPlanner.h"
 #include "NTCVTLayerLayout.h"
 #include "NTCVirtualTextureLayer.h"
 
@@ -292,7 +294,8 @@ TArray<UNTCVirtualTextureLayer*> UNTCEditorLibrary::CreateVirtualTextureLayersFo
 	const FString& OutputFolder,
 	const int32 TileSize,
 	const int32 TileBorderSize,
-	const bool bWrapBorder)
+	const bool bWrapBorder,
+	const bool bBindFallbackSourceVT)
 {
 	TArray<UNTCVirtualTextureLayer*> Results;
 	if (!TextureSet)
@@ -360,8 +363,10 @@ TArray<UNTCVirtualTextureLayer*> UNTCEditorLibrary::CreateVirtualTextureLayersFo
 		}
 
 #if WITH_EDITORONLY_DATA
-		// 仅当源图本身启用了 VirtualTextureStreaming 时填入 PA5 回退槽，避免非 VT 源图引起采样器类型不匹配。
-		Layer->FallbackSourceVT = (Slot.Source && Slot.Source->VirtualTextureStreaming) ? Slot.Source.Get() : nullptr;
+		// 默认不绑定 FallbackSourceVT，避免 Shipping Cook 经硬引用将源 VT 贴图打入 .pak；仅在显式开启 PA5 对照回退时填充。
+		Layer->FallbackSourceVT = (bBindFallbackSourceVT && Slot.Source && Slot.Source->VirtualTextureStreaming)
+			? Slot.Source.Get()
+			: nullptr;
 #endif
 
 		Layer->UpdateResource();
@@ -389,7 +394,8 @@ UMaterialInstanceConstant* UNTCEditorLibrary::CreateVirtualTextureMaterialInstan
 	const FString& AssetName,
 	const int32 TileSize,
 	const int32 TileBorderSize,
-	const bool bWrapBorder)
+	const bool bWrapBorder,
+	const bool bBindFallbackSourceVT)
 {
 	if (!SourceOrParentMaterial || !TextureSet)
 	{
@@ -406,7 +412,7 @@ UMaterialInstanceConstant* UNTCEditorLibrary::CreateVirtualTextureMaterialInstan
 	}
 
 	const TArray<UNTCVirtualTextureLayer*> Layers = CreateVirtualTextureLayersForSet(
-		TextureSet, DestFolder, TileSize, TileBorderSize, bWrapBorder);
+		TextureSet, DestFolder, TileSize, TileBorderSize, bWrapBorder, bBindFallbackSourceVT);
 	if (Layers.Num() == 0)
 	{
 		UE_LOG(LogNTC, Error, TEXT("Mode=PlanA Asset=%s API=Editor Phase=CreateVTMaterial no VT layers were created"),
@@ -481,4 +487,345 @@ UMaterialInstanceConstant* UNTCEditorLibrary::CreateVirtualTextureMaterialInstan
 		BoundCount,
 		bCreated ? 1 : 0);
 	return MI;
+}
+
+FNTCPlanAVTBatchReport UNTCEditorLibrary::ConvertFolderToPlanAVT(
+	const FString& FolderPath,
+	const FString& OutputFolder,
+	const bool bDryRun,
+	const bool bAutoCompressSync,
+	const bool bBindFallbackSourceVT,
+	const int32 TileSize,
+	const int32 TileBorderSize,
+	const bool bWrapBorder,
+	const int32 MinTextureDimension,
+	const int32 MinChannelsPerSet)
+{
+	FNTCPlanAVTBatchReport Report;
+	Report.FolderPath = FolderPath;
+	Report.bDryRun = bDryRun;
+
+	FString CleanFolder = FolderPath;
+	CleanFolder.RemoveFromEnd(TEXT("/"));
+	if (CleanFolder.IsEmpty() || !FPackageName::IsValidLongPackageName(CleanFolder))
+	{
+		UE_LOG(LogNTC, Error, TEXT("Mode=PlanA Asset=None API=Editor Phase=BatchConvert invalid FolderPath '%s'"), *FolderPath);
+		return Report;
+	}
+
+	FString DestFolder = OutputFolder;
+	DestFolder.RemoveFromEnd(TEXT("/"));
+	if (DestFolder.IsEmpty() || !FPackageName::IsValidLongPackageName(DestFolder))
+	{
+		DestFolder = CleanFolder / TEXT("NTC_VT");
+	}
+	Report.OutputFolder = DestFolder;
+
+	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+	IAssetRegistry& Registry = AssetRegistryModule.Get();
+
+	FARFilter Filter;
+	Filter.PackagePaths.Add(FName(*CleanFolder));
+	Filter.bRecursivePaths = true;
+	Filter.ClassPaths.Add(UMaterialInstanceConstant::StaticClass()->GetClassPathName());
+	TArray<FAssetData> MaterialAssets;
+	Registry.GetAssets(Filter, MaterialAssets);
+
+	TMap<FString, UMaterialInstanceConstant*> LoadedMaterials;
+	TMap<FString, UTexture2D*> LoadedTextures;
+	TArray<FNTCVTMaterialSlotCandidate> Candidates;
+
+	for (const FAssetData& Asset : MaterialAssets)
+	{
+		UMaterialInstanceConstant* MI = Cast<UMaterialInstanceConstant>(Asset.GetAsset());
+		if (!MI)
+		{
+			continue;
+		}
+		++Report.ScannedMaterials;
+		const FString MatPath = MI->GetPathName();
+		LoadedMaterials.Add(MatPath, MI);
+
+		TArray<FMaterialParameterInfo> Infos;
+		TArray<FGuid> Ids;
+		MI->GetAllTextureParameterInfo(Infos, Ids);
+
+		for (const FMaterialParameterInfo& Info : Infos)
+		{
+			UTexture* Tex = nullptr;
+			if (!MI->GetTextureParameterValue(FHashedMaterialParameterInfo(Info), Tex) || !Tex)
+			{
+				continue;
+			}
+			if (Cast<UNTCVirtualTextureLayer>(Tex))
+			{
+				++Report.AlreadyBoundVTSlots;
+				continue;
+			}
+			UTexture2D* Tex2D = Cast<UTexture2D>(Tex);
+			if (!Tex2D || !Tex2D->VirtualTextureStreaming)
+			{
+				continue;
+			}
+			// 继承 v1 教训：严禁把 /Engine/ 内置占位图卷入压缩或替换。
+			if (!Tex2D->GetOutermost()->GetName().StartsWith(TEXT("/Game/")))
+			{
+				continue;
+			}
+			const int32 SrcW = Tex2D->Source.GetSizeX();
+			const int32 SrcH = Tex2D->Source.GetSizeY();
+			if (Tex2D->Source.GetNumMips() <= 0 || SrcW <= 0 || SrcH <= 0)
+			{
+				continue;
+			}
+
+			const ENTCChannelSemantic Semantic = NTCInferSemanticFromTexture(Tex2D, Info.Name.ToString());
+			const int32 ChannelCount = NTCChannelCount(Semantic, /*bHasAlpha=*/false);
+			const FString TexPath = Tex2D->GetPathName();
+			LoadedTextures.Add(TexPath, Tex2D);
+
+			FNTCVTMaterialSlotCandidate Cand;
+			Cand.MaterialPath = MatPath;
+			Cand.ParameterName = Info.Name;
+			Cand.Association = Info.Association;
+			Cand.LayerIndex = Info.Index;
+			Cand.Semantic = Semantic;
+			Cand.ChannelCount = ChannelCount;
+			Cand.TexturePath = TexPath;
+			Cand.Width = SrcW;
+			Cand.Height = SrcH;
+			Candidates.Add(MoveTemp(Cand));
+		}
+	}
+
+	FNTCVTBatchPlanConfig Config;
+	Config.MaxChannelsPerSet = 16;
+	Config.MaxSlotsPerSet = FNTCVTLayerLayout::MaxLayersPerProducer;
+	Config.MinChannelsPerSet = FMath::Max(1, MinChannelsPerSet);
+	Config.MinTextureDimension = FMath::Max(1, MinTextureDimension);
+
+	const FNTCVTBatchPlanResult Plan = FNTCVTBatchPlanner::BuildPlan(Candidates, Config);
+	Report.EligibleMaterials = Plan.EligibleMaterials;
+	Report.MatchedVTSlots = Plan.MatchedSlots;
+	Report.UniqueVTSourceTextures = Plan.UniqueSourceTextures;
+	Report.PlannedTextureSets = Plan.PlannedSets.Num();
+	Report.SplitChunks = Plan.SplitChunks;
+	Report.SkippedSmallSlots = Plan.SkippedSmallSlots;
+	Report.SkippedLowBenefitChunks = Plan.SkippedLowBenefitChunks;
+
+	if (bDryRun)
+	{
+		UE_LOG(LogNTC, Display,
+			TEXT("Mode=PlanA Phase=BatchConvertDryRun Folder=%s Output=%s ScannedMI=%d EligibleMI=%d MatchedSlots=%d AlreadyBound=%d UniqueVTTex=%d PlannedSets=%d SplitChunks=%d SkippedSmall=%d SkippedLowBenefit=%d"),
+			*CleanFolder,
+			*DestFolder,
+			Report.ScannedMaterials,
+			Report.EligibleMaterials,
+			Report.MatchedVTSlots,
+			Report.AlreadyBoundVTSlots,
+			Report.UniqueVTSourceTextures,
+			Report.PlannedTextureSets,
+			Report.SplitChunks,
+			Report.SkippedSmallSlots,
+			Report.SkippedLowBenefitChunks);
+		return Report;
+	}
+
+	float DefaultBpp = 5.0f;
+	if (const UNTCDeveloperSettings* Settings = GetDefault<UNTCDeveloperSettings>())
+	{
+		DefaultBpp = Settings->DefaultBitsPerPixel;
+	}
+
+	TArray<TArray<UNTCVirtualTextureLayer*>> LayersPerSet;
+	LayersPerSet.SetNum(Plan.PlannedSets.Num());
+
+	for (int32 SetIdx = 0; SetIdx < Plan.PlannedSets.Num(); ++SetIdx)
+	{
+		const FNTCVTPlannedSet& PlannedSet = Plan.PlannedSets[SetIdx];
+		const FString SetAssetName = SanitizeAssetToken(PlannedSet.SuggestedName);
+
+		bool bCreated = false;
+		UNTCTextureSet* TextureSet = FindOrCreatePackageAsset<UNTCTextureSet>(DestFolder, SetAssetName, bCreated);
+		if (!TextureSet)
+		{
+			UE_LOG(LogNTC, Error, TEXT("Mode=PlanA Phase=BatchConvert failed to create TextureSet %s/%s"), *DestFolder, *SetAssetName);
+			continue;
+		}
+
+		TextureSet->Modify();
+		if (bCreated)
+		{
+			TextureSet->BitsPerPixel = DefaultBpp;
+		}
+		TextureSet->Channels.Reset();
+		TextureSet->Channels.Reserve(PlannedSet.Slots.Num());
+		for (const FNTCVTPlannedSetSlot& PlannedSlot : PlannedSet.Slots)
+		{
+			FNTCChannelSlot Slot;
+			Slot.Semantic = PlannedSlot.Semantic;
+			Slot.ParameterName = PlannedSlot.PreferredParameterName;
+			Slot.ParameterAssociation = PlannedSlot.PreferredAssociation;
+			Slot.ParameterLayerIndex = PlannedSlot.PreferredLayerIndex;
+#if WITH_EDITORONLY_DATA
+			Slot.Source = LoadedTextures.FindRef(PlannedSlot.TexturePath);
+#endif
+			TextureSet->Channels.Add(MoveTemp(Slot));
+		}
+		TextureSet->MarkPackageDirty();
+		++Report.CreatedOrUpdatedSets;
+
+		if (bAutoCompressSync)
+		{
+			if (TextureSet->GetPayloadSize() > 0)
+			{
+				++Report.CompressedSets;
+			}
+			else
+			{
+				FString CompressError;
+				if (CompressTextureSetSync(TextureSet, CompressError))
+				{
+					++Report.CompressedSets;
+				}
+				else
+				{
+					++Report.FailedCompressSets;
+					UE_LOG(LogNTC, Error, TEXT("Mode=PlanA Asset=%s Phase=BatchCompress failed: %s"),
+						*TextureSet->GetName(), *CompressError);
+				}
+			}
+		}
+
+		LayersPerSet[SetIdx] = CreateVirtualTextureLayersForSet(
+			TextureSet, DestFolder, TileSize, TileBorderSize, bWrapBorder, bBindFallbackSourceVT);
+		Report.CreatedOrUpdatedLayers += LayersPerSet[SetIdx].Num();
+	}
+
+	// 按材质分组原位替换 VT 槽位，避免对同一 MI 重复触发多次 PostEditChange。
+	TMap<FString, TArray<const FNTCVTPlannedMaterialOverride*>> OverridesByMaterial;
+	for (const FNTCVTPlannedMaterialOverride& Ov : Plan.MaterialOverrides)
+	{
+		OverridesByMaterial.FindOrAdd(Ov.MaterialPath).Add(&Ov);
+	}
+
+	for (const TPair<FString, TArray<const FNTCVTPlannedMaterialOverride*>>& Pair : OverridesByMaterial)
+	{
+		UMaterialInstanceConstant* MI = LoadedMaterials.FindRef(Pair.Key);
+		if (!MI)
+		{
+			continue;
+		}
+		bool bModified = false;
+		for (const FNTCVTPlannedMaterialOverride* Ov : Pair.Value)
+		{
+			if (!LayersPerSet.IsValidIndex(Ov->PlannedSetIndex) || !LayersPerSet[Ov->PlannedSetIndex].IsValidIndex(Ov->SlotIndex))
+			{
+				continue;
+			}
+			UNTCVirtualTextureLayer* Layer = LayersPerSet[Ov->PlannedSetIndex][Ov->SlotIndex];
+			if (!Layer)
+			{
+				continue;
+			}
+			if (!bModified)
+			{
+				MI->Modify();
+				bModified = true;
+			}
+			const FMaterialParameterInfo ParamInfo(Ov->ParameterName, Ov->Association, Ov->LayerIndex);
+			MI->SetTextureParameterValueEditorOnly(ParamInfo, Layer);
+			++Report.ReplacedMaterialSlots;
+		}
+		if (bModified)
+		{
+			MI->PostEditChange();
+			MI->MarkPackageDirty();
+		}
+	}
+
+	UE_LOG(LogNTC, Display,
+		TEXT("Mode=PlanA Phase=BatchConvertDone Folder=%s Output=%s EligibleMI=%d Sets=%d Compressed=%d FailedCompress=%d Layers=%d ReplacedSlots=%d FallbackBound=%d"),
+		*CleanFolder,
+		*DestFolder,
+		Report.EligibleMaterials,
+		Report.CreatedOrUpdatedSets,
+		Report.CompressedSets,
+		Report.FailedCompressSets,
+		Report.CreatedOrUpdatedLayers,
+		Report.ReplacedMaterialSlots,
+		bBindFallbackSourceVT ? 1 : 0);
+	return Report;
+}
+
+int32 UNTCEditorLibrary::RestorePlanAVTMaterialsInFolder(const FString& FolderPath)
+{
+	FString CleanFolder = FolderPath;
+	CleanFolder.RemoveFromEnd(TEXT("/"));
+	if (CleanFolder.IsEmpty() || !FPackageName::IsValidLongPackageName(CleanFolder))
+	{
+		UE_LOG(LogNTC, Error, TEXT("Mode=PlanA Asset=None API=Editor Phase=RestoreVTMaterials invalid FolderPath '%s'"), *FolderPath);
+		return 0;
+	}
+
+	FAssetRegistryModule& AssetRegistryModule = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+	IAssetRegistry& Registry = AssetRegistryModule.Get();
+
+	FARFilter Filter;
+	Filter.PackagePaths.Add(FName(*CleanFolder));
+	Filter.bRecursivePaths = true;
+	Filter.ClassPaths.Add(UMaterialInstanceConstant::StaticClass()->GetClassPathName());
+	TArray<FAssetData> MaterialAssets;
+	Registry.GetAssets(Filter, MaterialAssets);
+
+	int32 RestoredMaterials = 0;
+	int32 RestoredSlots = 0;
+
+	for (const FAssetData& Asset : MaterialAssets)
+	{
+		UMaterialInstanceConstant* MI = Cast<UMaterialInstanceConstant>(Asset.GetAsset());
+		if (!MI)
+		{
+			continue;
+		}
+
+		TArray<TPair<FMaterialParameterInfo, UTexture2D*>> PendingRestores;
+		for (const FTextureParameterValue& ParamValue : MI->TextureParameterValues)
+		{
+			const UNTCVirtualTextureLayer* Layer = Cast<UNTCVirtualTextureLayer>(ParamValue.ParameterValue);
+			if (!Layer || !Layer->TextureSet)
+			{
+				continue;
+			}
+			if (!Layer->TextureSet->Channels.IsValidIndex(Layer->SlotIndex))
+			{
+				continue;
+			}
+#if WITH_EDITORONLY_DATA
+			if (UTexture2D* SourceTex = Layer->TextureSet->Channels[Layer->SlotIndex].Source.Get())
+			{
+				PendingRestores.Emplace(ParamValue.ParameterInfo, SourceTex);
+			}
+#endif
+		}
+
+		if (PendingRestores.IsEmpty())
+		{
+			continue;
+		}
+
+		MI->Modify();
+		for (const TPair<FMaterialParameterInfo, UTexture2D*>& Pair : PendingRestores)
+		{
+			MI->SetTextureParameterValueEditorOnly(Pair.Key, Pair.Value);
+			++RestoredSlots;
+		}
+		MI->PostEditChange();
+		MI->MarkPackageDirty();
+		++RestoredMaterials;
+	}
+
+	UE_LOG(LogNTC, Display, TEXT("Mode=PlanA Phase=RestoreVTMaterials Folder=%s RestoredMI=%d RestoredSlots=%d"),
+		*CleanFolder, RestoredMaterials, RestoredSlots);
+	return RestoredSlots;
 }

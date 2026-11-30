@@ -6,6 +6,7 @@
 #include "HAL/CriticalSection.h"
 #include "NTCTextureSet.h"
 #include "NTCVTFinalizer.h"
+#include "NTCVTLatencyTracker.h"
 #include "NTCVTLatentLRUCache.h"
 #include "NTCVTPayloadLoader.h"
 #include "NTCVTProducerModule.h"
@@ -70,6 +71,9 @@ struct FNTCVTSharedProducerEntry
 	int32 PinnedStartMip = 0;
 	/** 按需流送模式下保留压缩态 .ntc 字节，供后台线程池安全只读解压单 Mip（不触碰 UObject）。 */
 	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> CompressedPayload;
+	int64 LatentAllocatedBytes = 0;
+	int64 WeightsAllocatedBytes = 0;
+	int64 CompressedPayloadBytes = 0;
 	int32 RefCount = 0;
 };
 
@@ -106,6 +110,10 @@ public:
 
 	bool TryConsumeGlobalPageBudget(uint32 CurrentFrame, int32 GlobalMaxPagesPerFrame);
 	void TouchCache(uint64 ProducerId, int32 NeuralMip, uint64 CurrentFrame);
+	void RecordPageMiss(uint64 ProducerId, uint8 VLevel, uint64 VAddress);
+	void RecordPageReady(uint64 ProducerId, uint8 VLevel, uint64 VAddress);
+	void RecordPendingResponse();
+	void RecordSaturatedResponse();
 	void Release(const FNTCVTSharedProducerKey& Key);
 	void ShutdownAll();
 
@@ -115,6 +123,7 @@ public:
 #endif
 
 	void GetStats(FNTCVTRuntimeStats& OutStats) const;
+	void ResetStats();
 
 private:
 	void DestroyEntryOnRenderThread(const TSharedPtr<FNTCVTSharedProducerEntry, ESPMode::ThreadSafe>& Entry);
@@ -127,6 +136,8 @@ private:
 	void PublishAtomicStatsLocked();
 
 	mutable FCriticalSection RegistryMutex;
+	mutable FCriticalSection LatencyMutex;
+	FNTCVTLatencyTracker LatencyTracker;
 	uint64 NextProducerId = 0;
 	uint32 GlobalBudgetFrameNumber = MAX_uint32;
 	int32 GlobalPagesDispatchedThisFrame = 0;
@@ -136,7 +147,12 @@ private:
 	TAtomic<int32> AtomicActiveProducers{ 0 };
 	TAtomic<int64> AtomicLatentResidentBytes{ 0 };
 	TAtomic<int32> AtomicLatentEntryCount{ 0 };
+	TAtomic<int64> AtomicLatentAllocatedVRAMBytes{ 0 };
+	TAtomic<int64> AtomicWeightsAllocatedVRAMBytes{ 0 };
+	TAtomic<int64> AtomicCompressedPayloadRAMBytes{ 0 };
 	TAtomic<uint64> PagesProducedTotal{ 0 };
 	TAtomic<uint64> LatentMipsLoadedTotal{ 0 };
 	TAtomic<uint64> LatentMipsEvictedTotal{ 0 };
+	TAtomic<uint64> PendingResponsesTotal{ 0 };
+	TAtomic<uint64> SaturatedResponsesTotal{ 0 };
 };

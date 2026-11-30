@@ -10,9 +10,10 @@
 
 DEFINE_LOG_CATEGORY(LogNTCVT);
 
-// 在 NTCVirtualTextureLayer.cpp 中实现，避免头文件暴露渲染线程注册表细节。
+// 在 NTCVTSharedProducerRegistry.cpp 中实现，避免头文件暴露渲染线程注册表细节。
 void NTCVTShutdownSharedProducers();
 void NTCVTGetSharedProducerStats(FNTCVTRuntimeStats& OutStats);
+void NTCVTResetSharedProducerStats();
 
 namespace
 {
@@ -52,15 +53,35 @@ FAutoConsoleCommand CmdDumpNTCVTStats(
 	FConsoleCommandDelegate::CreateLambda([]()
 	{
 		const FNTCVTRuntimeStats Stats = FNTCVTProducerModule::GetRuntimeStats();
+		constexpr double kInvMB = 1.0 / (1024.0 * 1024.0);
 		UE_LOG(LogNTCVT, Display,
-			TEXT("NTC.VT.Stats ActiveProducers=%d LatentCache=%.2f/%.2f MB (%d entries) PagesProduced=%llu LatentMipsLoaded=%llu Evicted=%llu"),
+			TEXT("NTC.VT.Stats ActiveProducers=%d LatentLRU=%.2f/%.2f MB (%d entries) LatentVRAM=%.2f MB WeightsVRAM=%.2f MB PayloadRAM=%.2f MB PagesProduced=%llu LatentMipsLoaded=%llu Evicted=%llu Pending=%llu Saturated=%llu LatencyMs(n=%d P50=%.2f P95=%.2f P99=%.2f Max=%.2f)"),
 			Stats.ActiveProducers,
-			static_cast<double>(Stats.LatentCacheResidentBytes) / (1024.0 * 1024.0),
-			static_cast<double>(Stats.LatentCacheBudgetBytes) / (1024.0 * 1024.0),
+			static_cast<double>(Stats.LatentCacheResidentBytes) * kInvMB,
+			static_cast<double>(Stats.LatentCacheBudgetBytes) * kInvMB,
 			Stats.LatentCacheEntries,
+			static_cast<double>(Stats.LatentAllocatedVRAMBytes) * kInvMB,
+			static_cast<double>(Stats.WeightsAllocatedVRAMBytes) * kInvMB,
+			static_cast<double>(Stats.CompressedPayloadRAMBytes) * kInvMB,
 			Stats.PagesProducedTotal,
 			Stats.LatentMipsLoadedTotal,
-			Stats.LatentMipsEvictedTotal);
+			Stats.LatentMipsEvictedTotal,
+			Stats.PendingResponsesTotal,
+			Stats.SaturatedResponsesTotal,
+			Stats.LatencySampleCount,
+			Stats.PageLatencyP50Ms,
+			Stats.PageLatencyP95Ms,
+			Stats.PageLatencyP99Ms,
+			Stats.PageLatencyMaxMs);
+	}));
+
+FAutoConsoleCommand CmdResetNTCVTStats(
+	TEXT("NTC.VT.ResetStats"),
+	TEXT("Reset NTC Plan A VT Producer latency window and event counters (keeps active VRAM/RAM gauges)."),
+	FConsoleCommandDelegate::CreateLambda([]()
+	{
+		FNTCVTProducerModule::ResetRuntimeStats();
+		UE_LOG(LogNTCVT, Display, TEXT("NTC.VT.ResetStats done."));
 	}));
 } // namespace
 
@@ -119,6 +140,11 @@ FNTCVTRuntimeStats FNTCVTProducerModule::GetRuntimeStats()
 	FNTCVTRuntimeStats Stats;
 	NTCVTGetSharedProducerStats(Stats);
 	return Stats;
+}
+
+void FNTCVTProducerModule::ResetRuntimeStats()
+{
+	NTCVTResetSharedProducerStats();
 }
 
 IMPLEMENT_MODULE(FNTCVTProducerModule, NTCVTProducer)

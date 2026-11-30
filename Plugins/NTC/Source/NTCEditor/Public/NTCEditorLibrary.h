@@ -91,6 +91,64 @@ struct NTCEDITOR_API FNTCPreflightReport
 	float EstimatedSavingsPercent = 0.0f;
 };
 
+/** 方案 A（VT Page Producer）整目录批量接入报告。 */
+USTRUCT(BlueprintType)
+struct NTCEDITOR_API FNTCPlanAVTBatchReport
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	FString FolderPath;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	FString OutputFolder;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	bool bDryRun = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 ScannedMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 EligibleMaterials = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 MatchedVTSlots = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 AlreadyBoundVTSlots = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 UniqueVTSourceTextures = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 PlannedTextureSets = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 SplitChunks = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 SkippedSmallSlots = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 SkippedLowBenefitChunks = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 CreatedOrUpdatedSets = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 CompressedSets = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 FailedCompressSets = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 CreatedOrUpdatedLayers = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "NTC|VirtualTexture")
+	int32 ReplacedMaterialSlots = 0;
+};
+
 /**
  * 编辑器自动化与批处理入口（供 Python / Editor Utility Blueprint 调用）。
  */
@@ -142,6 +200,7 @@ public:
 	/**
 	 * 方案 A（VT Page Producer）：为指定 UNTCTextureSet 的全部有效通道槽幂等生成或更新 UNTCVirtualTextureLayer 代理资产。
 	 * OutputFolder 为空时默认输出到 TextureSet 所在目录；生成的代理资产命名为 VTL_<SetName>_<SlotParam>。
+	 * bBindFallbackSourceVT 默认为 false，避免 Shipping Cook 通过 FallbackSourceVT 硬引用将源 VT 贴图打进 .pak。
 	 */
 	UFUNCTION(BlueprintCallable, Category = "NTC|VirtualTexture")
 	static TArray<UNTCVirtualTextureLayer*> CreateVirtualTextureLayersForSet(
@@ -149,7 +208,8 @@ public:
 		const FString& OutputFolder = TEXT(""),
 		int32 TileSize = 128,
 		int32 TileBorderSize = 4,
-		bool bWrapBorder = true);
+		bool bWrapBorder = true,
+		bool bBindFallbackSourceVT = false);
 
 	/**
 	 * 方案 A（VT Page Producer）：基于源材质/主材质与 UNTCTextureSet 幂等生成或更新标准 VT 材质实例，
@@ -164,5 +224,34 @@ public:
 		const FString& AssetName = TEXT(""),
 		int32 TileSize = 128,
 		int32 TileBorderSize = 4,
-		bool bWrapBorder = true);
+		bool bWrapBorder = true,
+		bool bBindFallbackSourceVT = false);
+
+	/**
+	 * 方案 A（VT Page Producer）整目录批量接入：
+	 * 扫描 FolderPath 下所有 MaterialInstanceConstant 的 /Game/ Virtual Texture 槽位，
+	 * 按同分辨率分桶、超 16 通道/8 槽位自动拆分并跨材质去重，幂等生成 UNTCTextureSet 与 UNTCVirtualTextureLayer，
+	 * 原位替换 MI 参数槽（零改动 StaticMesh / PackedLevelActor / 关卡 / 主材质）。
+	 * bDryRun=true 时仅执行只读规划与日志输出，不创建或修改任何资产。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|VirtualTexture")
+	static FNTCPlanAVTBatchReport ConvertFolderToPlanAVT(
+		const FString& FolderPath,
+		const FString& OutputFolder = TEXT(""),
+		bool bDryRun = true,
+		bool bAutoCompressSync = false,
+		bool bBindFallbackSourceVT = false,
+		int32 TileSize = 128,
+		int32 TileBorderSize = 4,
+		bool bWrapBorder = true,
+		int32 MinTextureDimension = 512,
+		int32 MinChannelsPerSet = 3);
+
+	/**
+	 * 方案 A（VT Page Producer）一键还原：
+	 * 扫描 FolderPath 下所有 MaterialInstanceConstant，将绑定到 UNTCVirtualTextureLayer 的槽位
+	 * 经由关联 UNTCTextureSet 的编辑器源图恢复为原源 VT 贴图。返回还原的槽位数。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "NTC|VirtualTexture")
+	static int32 RestorePlanAVTMaterialsInFolder(const FString& FolderPath);
 };

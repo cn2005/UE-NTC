@@ -11,12 +11,26 @@ DECLARE_LOG_CATEGORY_EXTERN(LogNTCVT, Log, All);
 struct NTCVTPRODUCER_API FNTCVTRuntimeStats
 {
 	int32 ActiveProducers = 0;
+	/** LRU 逻辑驻留的 Latent Mip 字节总和（不含已被逻辑淘汰的 Mip）。 */
 	int64 LatentCacheResidentBytes = 0;
 	int64 LatentCacheBudgetBytes = 0;
 	int32 LatentCacheEntries = 0;
+	/** GPU 实际分配的 Latent Texture2DArray 全 Mip 链 VRAM 字节总和。 */
+	int64 LatentAllocatedVRAMBytes = 0;
+	/** GPU 实际分配的 INT8 MLP Weights ByteAddressBuffer VRAM 字节总和。 */
+	int64 WeightsAllocatedVRAMBytes = 0;
+	/** 懒加载模式下 CPU RAM 常驻的压缩态 .ntc 载荷字节总和。 */
+	int64 CompressedPayloadRAMBytes = 0;
 	uint64 PagesProducedTotal = 0;
 	uint64 LatentMipsLoadedTotal = 0;
 	uint64 LatentMipsEvictedTotal = 0;
+	uint64 PendingResponsesTotal = 0;
+	uint64 SaturatedResponsesTotal = 0;
+	int32 LatencySampleCount = 0;
+	double PageLatencyP50Ms = 0.0;
+	double PageLatencyP95Ms = 0.0;
+	double PageLatencyP99Ms = 0.0;
+	double PageLatencyMaxMs = 0.0;
 };
 
 class NTCVTPRODUCER_API FNTCVTProducerModule : public IModuleInterface
@@ -42,4 +56,7 @@ public:
 
 	/** 读取当前运行期统计快照。 */
 	static FNTCVTRuntimeStats GetRuntimeStats();
+
+	/** 重置延迟窗口与累计事件计数器（保留当前活跃 Producer 的显存/内存存量账本）。 */
+	static void ResetRuntimeStats();
 };

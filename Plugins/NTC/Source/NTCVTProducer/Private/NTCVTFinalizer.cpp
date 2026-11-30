@@ -6,6 +6,7 @@
 #include "Misc/ScopeLock.h"
 #include "NTCPageDecompressShader.h"
 #include "NTCVTPageMath.h"
+#include "NTCVTSharedProducerRegistry.h"
 #include "RHIStaticStates.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
@@ -22,7 +23,8 @@ END_SHADER_PARAMETER_STRUCT()
 FNTCVirtualTextureFinalizer::FNTCVirtualTextureFinalizer(
 	const FNTCVTSharedProducerInitDesc& InInit,
 	TAtomic<uint64>& InPagesProducedCounter)
-	: ProducerDesc(InInit.ProducerDesc)
+	: ProducerId(InInit.ProducerId)
+	, ProducerDesc(InInit.ProducerDesc)
 	, Constants(InInit.Constants)
 	, LatentSRV(InInit.LatentSRV)
 	, WeightsSRV(InInit.WeightsSRV)
@@ -190,6 +192,7 @@ void FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder& GraphBuilder)
 			DecompressGroups);
 
 		PagesProducedCounter.IncrementExchange();
+		FNTCVTSharedProducerRegistry::Get().RecordPageReady(ProducerId, Tile.VLevel, Tile.VAddress);
 
 		if (!bUseBlockCompression)
 		{

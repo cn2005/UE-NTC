@@ -4,6 +4,7 @@
 
 #include "Async/Async.h"
 #include "EngineModule.h"
+#include "HAL/PlatformTime.h"
 #include "Misc/ScopeLock.h"
 #include "Modules/ModuleManager.h"
 #include "NTCVTLayerLayout.h"
@@ -21,6 +22,16 @@ int64 ComputeLatentMipBytes(int32 BaseLatentW, int32 BaseLatentH, int32 ArraySiz
 	const int32 W = FMath::Max(BaseLatentW >> FMath::Min(Mip, 30), 1);
 	const int32 H = FMath::Max(BaseLatentH >> FMath::Min(Mip, 30), 1);
 	return static_cast<int64>(W) * static_cast<int64>(H) * static_cast<int64>(FMath::Max(ArraySize, 1)) * kBgra4BytesPerPixel;
+}
+
+int64 ComputeTotalLatentChainBytes(int32 BaseLatentW, int32 BaseLatentH, int32 ArraySize, int32 MipLevels)
+{
+	int64 Total = 0;
+	for (int32 Mip = 0; Mip < FMath::Max(MipLevels, 1); ++Mip)
+	{
+		Total += ComputeLatentMipBytes(BaseLatentW, BaseLatentH, ArraySize, Mip);
+	}
+	return Total;
 }
 
 void UploadLatentSlicesOnRenderThread(FRHITexture* LatentTexture, const TArray<FNTCVTLatentSlice>& Slices)
@@ -153,6 +164,15 @@ FVirtualTextureProducerHandle FNTCVTSharedProducerRegistry::AcquireOrCreate(
 	Entry->LatentMipLevels = InOutPayload.LatentMipLevels;
 	Entry->PinnedStartMip = InitialResidentStartMip;
 	Entry->CompressedPayload = Key.bLazyLatentStreaming ? CompressedPayload : nullptr;
+	Entry->LatentAllocatedBytes = ComputeTotalLatentChainBytes(
+		InOutPayload.LatentWidth,
+		InOutPayload.LatentHeight,
+		InOutPayload.LatentArraySize,
+		InOutPayload.LatentMipLevels);
+	Entry->WeightsAllocatedBytes = static_cast<int64>(InOutPayload.WeightsBytes.Num());
+	Entry->CompressedPayloadBytes = Entry->CompressedPayload.IsValid()
+		? static_cast<int64>(Entry->CompressedPayload->Num())
+		: 0ll;
 
 	// 1. 创建 PF_B4G4R4A4 Latent Texture2DArray，并上传初始常驻 Mip（按需模式下仅粗层常驻）。
 	const FRHITextureCreateDesc LatentDesc = FRHITextureCreateDesc::Create2DArray(
@@ -305,6 +325,30 @@ void FNTCVTSharedProducerRegistry::TouchCache(uint64 ProducerId, int32 NeuralMip
 	LatentCache.Touch(FNTCVTLatentCacheKey{ ProducerId, NeuralMip }, CurrentFrame);
 }
 
+void FNTCVTSharedProducerRegistry::RecordPageMiss(uint64 ProducerId, uint8 VLevel, uint64 VAddress)
+{
+	const double NowSeconds = FPlatformTime::Seconds();
+	FScopeLock Lock(&LatencyMutex);
+	LatencyTracker.RecordPageMiss(FNTCVTPageKey{ ProducerId, VAddress, VLevel }, NowSeconds);
+}
+
+void FNTCVTSharedProducerRegistry::RecordPageReady(uint64 ProducerId, uint8 VLevel, uint64 VAddress)
+{
+	const double NowSeconds = FPlatformTime::Seconds();
+	FScopeLock Lock(&LatencyMutex);
+	LatencyTracker.RecordPageReady(FNTCVTPageKey{ ProducerId, VAddress, VLevel }, NowSeconds);
+}
+
+void FNTCVTSharedProducerRegistry::RecordPendingResponse()
+{
+	PendingResponsesTotal.IncrementExchange();
+}
+
+void FNTCVTSharedProducerRegistry::RecordSaturatedResponse()
+{
+	SaturatedResponsesTotal.IncrementExchange();
+}
+
 void FNTCVTSharedProducerRegistry::Release(const FNTCVTSharedProducerKey& Key)
 {
 	check(IsInRenderingThread());
@@ -389,14 +433,43 @@ TSharedPtr<FNTCVTSharedProducerEntry, ESPMode::ThreadSafe> FNTCVTSharedProducerR
 
 void FNTCVTSharedProducerRegistry::GetStats(FNTCVTRuntimeStats& OutStats) const
 {
-	// 全部从原子快照读取，Game Thread 调用无锁且无数据竞态。
+	// 存量账本与累计事件从原子快照读取，延迟分位通过独立 LatencyMutex 读取，避免与 RegistryMutex 嵌套。
 	OutStats.ActiveProducers = AtomicActiveProducers.Load();
 	OutStats.LatentCacheResidentBytes = AtomicLatentResidentBytes.Load();
 	OutStats.LatentCacheBudgetBytes = static_cast<int64>(FNTCVTProducerModule::GetLatentCacheBudgetMB()) * 1024ll * 1024ll;
 	OutStats.LatentCacheEntries = AtomicLatentEntryCount.Load();
+	OutStats.LatentAllocatedVRAMBytes = AtomicLatentAllocatedVRAMBytes.Load();
+	OutStats.WeightsAllocatedVRAMBytes = AtomicWeightsAllocatedVRAMBytes.Load();
+	OutStats.CompressedPayloadRAMBytes = AtomicCompressedPayloadRAMBytes.Load();
 	OutStats.PagesProducedTotal = PagesProducedTotal.Load();
 	OutStats.LatentMipsLoadedTotal = LatentMipsLoadedTotal.Load();
 	OutStats.LatentMipsEvictedTotal = LatentMipsEvictedTotal.Load();
+	OutStats.PendingResponsesTotal = PendingResponsesTotal.Load();
+	OutStats.SaturatedResponsesTotal = SaturatedResponsesTotal.Load();
+
+	FNTCVTLatencySummary LatencySummary;
+	{
+		FScopeLock Lock(&LatencyMutex);
+		LatencySummary = LatencyTracker.ComputeSummary();
+	}
+	OutStats.LatencySampleCount = LatencySummary.SampleCount;
+	OutStats.PageLatencyP50Ms = LatencySummary.P50Ms;
+	OutStats.PageLatencyP95Ms = LatencySummary.P95Ms;
+	OutStats.PageLatencyP99Ms = LatencySummary.P99Ms;
+	OutStats.PageLatencyMaxMs = LatencySummary.MaxMs;
+}
+
+void FNTCVTSharedProducerRegistry::ResetStats()
+{
+	PagesProducedTotal.Store(0);
+	LatentMipsLoadedTotal.Store(0);
+	LatentMipsEvictedTotal.Store(0);
+	PendingResponsesTotal.Store(0);
+	SaturatedResponsesTotal.Store(0);
+	{
+		FScopeLock Lock(&LatencyMutex);
+		LatencyTracker.Reset();
+	}
 }
 
 void FNTCVTSharedProducerRegistry::DestroyEntryOnRenderThread(
@@ -485,9 +558,24 @@ void FNTCVTSharedProducerRegistry::SyncBudgetAndRegisterMips(
 
 void FNTCVTSharedProducerRegistry::PublishAtomicStatsLocked()
 {
+	int64 TotalLatentVRAM = 0;
+	int64 TotalWeightsVRAM = 0;
+	int64 TotalPayloadRAM = 0;
+	for (const TPair<FNTCVTSharedProducerKey, TSharedPtr<FNTCVTSharedProducerEntry, ESPMode::ThreadSafe>>& Pair : Entries)
+	{
+		if (Pair.Value.IsValid())
+		{
+			TotalLatentVRAM += Pair.Value->LatentAllocatedBytes;
+			TotalWeightsVRAM += Pair.Value->WeightsAllocatedBytes;
+			TotalPayloadRAM += Pair.Value->CompressedPayloadBytes;
+		}
+	}
 	AtomicActiveProducers.Store(Entries.Num());
 	AtomicLatentResidentBytes.Store(LatentCache.GetResidentBytes());
 	AtomicLatentEntryCount.Store(LatentCache.GetEntryCount());
+	AtomicLatentAllocatedVRAMBytes.Store(TotalLatentVRAM);
+	AtomicWeightsAllocatedVRAMBytes.Store(TotalWeightsVRAM);
+	AtomicCompressedPayloadRAMBytes.Store(TotalPayloadRAM);
 }
 
 void NTCVTShutdownSharedProducers()
@@ -498,6 +586,11 @@ void NTCVTShutdownSharedProducers()
 void NTCVTGetSharedProducerStats(FNTCVTRuntimeStats& OutStats)
 {
 	FNTCVTSharedProducerRegistry::Get().GetStats(OutStats);
+}
+
+void NTCVTResetSharedProducerStats()
+{
+	FNTCVTSharedProducerRegistry::Get().ResetStats();
 }
 
 #if WITH_DEV_AUTOMATION_TESTS
