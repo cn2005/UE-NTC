@@ -1,4 +1,4 @@
-diff --git a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
+﻿diff --git a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
 index 30f86f192..8b5b3976a 100644
 --- a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
 +++ b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
@@ -71,3 +71,36 @@ index 6147e73db..e3552202b 100644
  
  			if (Producer)
  			{
+diff --git a/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp b/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp
+index 12bbb34a8..240e2ef8b 100644
+--- a/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp
++++ b/Engine/Source/Runtime/Renderer/Private/VT/VirtualTextureSystem.cpp
+@@ -2397,18 +2397,18 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
+ 							const FVirtualTexturePhysicalSpace* RESTRICT PhysicalSpace = Producer.GetPhysicalSpaceForPhysicalGroup(ProducerPhysicalGroupIndex);
+ 							const FTexturePagePool& RESTRICT PagePool = PhysicalSpace->GetPagePool();
+ 							const uint32 pAddress = PagePool.FindPageAddress(ProducerHandle, ProducerPhysicalGroupIndex, TileToLoad.Local_vAddress, TileToLoad.Local_vLevel);
+-							checkf(pAddress != ~0u,
+-								TEXT("%s missing tile: LayerMask: %X, Layer %d, vAddress %06X, vLevel %d"),
+-								*Producer.GetName().ToString(), ProducerPhysicalGroupMask, ProducerPhysicalGroupIndex, TileToLoad.Local_vAddress, TileToLoad.Local_vLevel);
+-							
+-							int32 PhysicalLocalTextureIndex = 0;
+-							for (uint32 ProducerLayerIndex = 0u; ProducerLayerIndex < Producer.GetNumTextureLayers(); ++ProducerLayerIndex)
++							// NTC Plan A (P-A2): 多物理组共享 Producer 允许子集材质栈仅请求所需物理组，未请求且未驻留的物理组直接跳过。
++							if (pAddress != ~0u)
+ 							{
+-								if (Producer.GetPhysicalGroupIndexForTextureLayer(ProducerLayerIndex) == ProducerPhysicalGroupIndex)
++								int32 PhysicalLocalTextureIndex = 0;
++								for (uint32 ProducerLayerIndex = 0u; ProducerLayerIndex < Producer.GetNumTextureLayers(); ++ProducerLayerIndex)
+ 								{
+-									ProduceTarget[ProducerLayerIndex].PooledRenderTarget = PhysicalSpace->GetPhysicalTexture(PhysicalLocalTextureIndex);
+-									ProduceTarget[ProducerLayerIndex].pPageLocation = PhysicalSpace->GetPhysicalLocation(pAddress);
+-									PhysicalLocalTextureIndex++;
++									if (Producer.GetPhysicalGroupIndexForTextureLayer(ProducerLayerIndex) == ProducerPhysicalGroupIndex)
++									{
++										ProduceTarget[ProducerLayerIndex].PooledRenderTarget = PhysicalSpace->GetPhysicalTexture(PhysicalLocalTextureIndex);
++										ProduceTarget[ProducerLayerIndex].pPageLocation = PhysicalSpace->GetPhysicalLocation(pAddress);
++										PhysicalLocalTextureIndex++;
++									}
+ 								}
+ 							}
+ 						}
