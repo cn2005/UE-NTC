@@ -7,6 +7,35 @@
 
 Godot 时期的条目（0.1.0 / 0.1.1）以原文归档在文末，仅作历史记录，不再维护。
 
+## [0.3.0] - 2026-11-30
+
+完成 **方案 A（实时渲染标准基线 — UE 5.8 VT Page Producer）** 全链路闭环与 `DerelictCorridor`（311 张 SVT）全场景 Win64 Shipping 同口径对拍验收。
+
+### Added
+
+- **Runtime 模块 `NTCVTProducer`（方案 A 核心）**：
+  - 按职责拆分为 `NTCVTFinalizer`、`NTCVTProducer`、`NTCVTSharedProducerRegistry`、`NTCVirtualTextureLayer` 四个内聚模块；
+  - 仅在 UE VT 缺页时执行页级 RDG Compute MLP 推理（`FNTCPageDecompressCS`，单次覆盖多 PBR 图层），随后复用 UE `FCopyCompressCS` 经 `GRHISupportsUAVFormatAliasing` 直写 `PF_BC7` / `PF_BC5` / `PF_BC4` 物理池（RTX 5090 D 实测 2K 5 槽均值 **0.0452 ms/tile**，0 Copy、0 Readback，稳态帧 **0 次 MLP**）；
+  - Latent 按 `neuralMip` 粒度 LRU 预算缓存（`FNTCVTLatentLRUCache`）+ 后台线程池异步 GDeflate 解压与 `r.NTC.VT.MaxPagesPerFrame` 全局节流；
+  - 运行期观测埋点：`FNTCVTLatencyTracker`（Page Miss → Ready P50/P95/P99/Max）、`LatentVRAM` / `LatentLRU` / `WeightsVRAM` / `PayloadRAM` 拆分账本、`NTC.VT.DumpStats` 与 `NTC.VT.ResetStats` 命令。
+- **最小引擎源码补丁（`docs/On-Sample/patches/`）**：
+  - `P-A1-PF_B4G4R4A4.patch`：注册 `PF_B4G4R4A4` 并映射 `DXGI_FORMAT_B4G4R4A4_UNORM`（1× Latent 显存 + 免费硬件双线性过滤）；
+  - `P-A2-GetProducerLayerIndex.patch`：透传共享 Producer 槽位索引、按物理组计算 `PhysicalTextureIndex`、导出 `FCopyCompressCS` 及放行多物理组子集材质栈缺页。
+- **方案 A 编辑器全场景批量工具**：
+  - `FNTCVTBatchPlanner`（同分辨率分桶、超 16 通道/8 槽位自动拆分、跨材质去重）；
+  - `UNTCEditorLibrary::ConvertFolderToPlanAVT`（原位替换 `MI_*` VT 槽位，零改动网格/蓝图/关卡/主材质）与 `RestorePlanAVTMaterialsInFolder`（一键无损还原）；
+  - `UNTCVirtualTextureLayer` 资产工厂、`AssetDefinition` 预览保护与 14 项 D3D12 SM6 自动化测试全绿。
+- **`DerelictCorridor` 全场景实测（`A_Std_VT` vs `PlanA_VT`，Win64 Shipping）**：
+  - 覆盖 215 `MI_*` / 718 槽位 / 300 唯一 VT 源图 → 126 套共享 `UNTCTextureSet`（0 失败）；
+  - 未压缩 Cooked 净省 **-813.47 MiB (-33.4%)**、净包体净省 **-184.64 MiB (-14.1%)**；首帧切关 **1,054.6 ms**（快于原生 SVT 1,134.3 ms 与 v1 On-Load 5,536.1 ms）；P50 缺页延迟 **3.22 ms**，稳态 VRAM 仅比原生 SVT 多 **+515 MB**（物理池重构直降 3.02 GB）。
+
+### Fixed
+
+- 修复 UE 5.8 `FVirtualTextureSystem::BeginUpdate` 在 RDG 后台线程调用 `RequestPageData`/`ProducePageData` 引发的线程断言与竞态；
+- 修复 `UNTCVirtualTextureLayer` 瓦片规格硬编码 128 与项目 `r.VT.TileSize=512` 冲突触发 `MaterialRenderProxy.cpp:428` 断言（改为 `bUseProjectVTTileSettings = true` 自动对齐）；
+- 修复 `NumPhysicalGroups = 1` 导致多格式排列组合物理池显存暴涨 +3.02 GB（改为每层独立物理组 + `Finalizer` 同帧同页合并保持 1 次 MLP）；
+- 修复 `CreateVirtualTextureLayersForSet` 默认绑定 `FallbackSourceVT` 导致源 VT 泄漏进 Shipping `.pak`；修复 `normal#N` 多法线后缀未走 `BC5`；移除 `NTCCompressJob` 对 L0 VT 源图的 v1 遗留拦截。
+
 ## [0.2.0] - 2026-11-27
 
 首个面向 Unreal Engine 5.8（Win64）公开发布的 **NTC On-Load 纯插件**版本（由原 Godot 4.7 GDExtension `godot-ntc` 0.1.x 迁来并重写）。严格定位于**非 Virtual Texture（非 VT）PBR 贴图集**且**占比与预计净省包体达标**的场景，内置预检盈亏门控与共享贴图 Cook 保护。
