@@ -1,171 +1,131 @@
-# NTC for Unreal Engine (`UE-NTC`)
+# NTC for Unreal Engine 5.8 (`UE-NTC`)
 
 **English** | [简体中文](README.zh-CN.md)
 
-An **On-Load** Unreal Engine 5.8 plugin integrating [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC) (`LibNTC v0.10.1-beta`) for **non-Virtual Texture (non-VT) PBR texture sets**, with built-in **preflight breakeven gating** and **shared-texture Cook protection**.
+**Real-Time Neural Texture Compression (Plan A — UE 5.8 Virtual Texture Page Producer)** integrating [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC) (`LibNTC v0.10.1-beta`) into Unreal Engine 5.8's native Streaming Virtual Texture (SVT) pipeline via **two minimal engine patches (13 files)** and a modular runtime/editor plugin (`NTC` / `NTCVTProducer` / `NTCEditor`).
 
-> **Important Scope Notice (Read First)**
-> - **Reduces packaged build size only — does NOT reduce VRAM.** On-Load decodes `.ntc` payloads to standard BCn `UTexture2D` textures (`BC4`/`BC7`) at runtime and binds them through standard UE Material Instance Dynamic (MID) parameters.
-> - **Strictly for non-Virtual Texture (non-VT) assets where net savings outweigh overhead.** Virtual Texture Streaming assets are not supported by pure-plugin On-Load; converting only a small fraction of non-VT textures in a VT-dominated project can cause net package bloat and load regression.
-> - **Built-in Preflight Gate:** Before creating any assets, the plugin audits your target folder and blocks conversion unless **non-VT pixel area ratio ≥ 50%** and **estimated net package savings ≥ 20 MB** (after deducting `libntc.dll`'s 6.67 MB footprint), while automatically skipping low-channel/small textures that would inflate under NTC.
+> **Scope & Honest Positioning**
+> - **Primary Mode — Plan A (Real-Time VT Page Producer, `v0.3.0`)**: Runs bounded, page-level GPU MLP inference **only on UE VT Page Miss**, then block-compresses directly into UE's native BC7/BC5/BC4 physical pools via RDG Compute + UAV Format Aliasing. Steady-state frames incur **zero BasePass MLP cost**, **zero shader permutation bloat**, and retain **100% native hardware VT anisotropic filtering**.
+> - **Does NOT reduce VRAM below native SVT**: Plan A trades a bounded VRAM/RAM footprint (Latent grid + Weights + compressed `.ntc` payload) for packaged build size reduction and native 60 FPS VT rendering.
+> - **Secondary Mode — On-Load (Zero Engine Patch)**: Retained for **non-VT** PBR assets only; see [Secondary Mode: On-Load](#secondary-mode-on-load-zero-engine-patch) and [docs/On-Load/](docs/On-Load/NTC-UE-OnLoad.md).
 
 This repository is **not** an official NVIDIA or Epic Games product.
 
 ---
 
-## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
+## UE 5.8.4 Engine Fork (Plan A)
 
-### 1. Large Environment Scene (898 Assets, 124 Standard PBR Texture Sets, Oodle Kraken Level 4)
+Plan A requires two minimal, reviewable engine patches (`P-A1` + `P-A2`, 13 files total) on top of `UnrealEngine 5.8.4-release`:
 
-| Configuration | Compressed `.pak` | `libntc.dll` | Net Packaged Content | Delta vs. Standard BCn |
-| :--- | ---: | ---: | ---: | :--- |
-| Standard BCn | 714.95 MB | 0.00 MB | **714.95 MB** | Baseline |
-| NTC On-Load (124 sets) | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB (-55.6%)** |
-
-### 2. Single 2K 5-Channel PBR Material (5.0 bpp)
-
-| Metric | Standard BCn (Mip Chain) | NTC On-Load (Source Stripped) | Delta |
-| :--- | ---: | ---: | :--- |
-| Cooked raw assets | 16.03 MB | 2.71 MB | **-83.1%** (5.92×) |
-| Post-pak compressed (Deflate Optimal) | 10.64 MB | 2.68 MB | **-74.8%** (3.97×) |
-| Fixed runtime DLL overhead | 0.00 MB | 6.67 MB (`libntc.dll`) | Fixed per build |
-| Warm decode (subsequent 2K sets) | — | 25–38 ms decode / 1–2 ms upload | Cached per `UNTCTextureSet` |
-| Cold-start first decode | — | 2,990.07 ms decode / 2.81 ms upload | Includes D3D12 init + first PSO compile |
-
-### 3. Virtual Texture & Runtime Constraints
-
-- **Virtual Texture exclusion:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's Virtual Texture physical pool. In VT-dominated projects, converting only a small number of remaining non-VT textures can increase net build size (due to `libntc.dll`'s 6.67 MB footprint and single-channel BC4 expansion) and add initial PSO compile latency; the built-in Preflight Gate blocks such folders by default.
-- **Runtime trade-offs:** Decoding 40 sets (135 textures) synchronously on level load in the 124-set test increased post-warmup first-frame load from 0.90 s to 5.54 s, with transient decode-time memory spikes (+1,922 MB RAM Δ / +1,813 MB VRAM Δ, including a +778.6 MB dual-device spike).
-
-Detailed benchmark methodology and reproduction logs are available in [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md).
+- **Private UE 5.8.4 Fork Branch**: [`cn2005/UnrealEngine@5.8.4-ntc-plan-a`](https://github.com/cn2005/UnrealEngine/tree/5.8.4-ntc-plan-a)
+  - *Epic Games EULA Notice*: Per the Unreal Engine EULA, forks of `EpicGames/UnrealEngine` are private and accessible only to GitHub accounts linked to Epic Games. If you do not have Epic GitHub access (404 on the link above), you can directly inspect the exact engine diffs in this public repository:
+    - [`docs/On-Sample/patches/P-A1-PF_B4G4R4A4.patch`](docs/On-Sample/patches/P-A1-PF_B4G4R4A4.patch) — Registers `PF_B4G4R4A4` mapped to `DXGI_FORMAT_B4G4R4A4_UNORM` (7 files) for 1× Latent VRAM + hardware bilinear filtering.
+    - [`docs/On-Sample/patches/P-A2-GetProducerLayerIndex.patch`](docs/On-Sample/patches/P-A2-GetProducerLayerIndex.patch) — Propagates `GetProducerLayerIndex()` for multi-layer shared producers, fixes physical layer indexing in `FAllocatedVirtualTexture`, allows subset physical groups in `FVirtualTextureSystem`, and exports `FCopyCompressCS` (6 files).
+  - **Zero modifications** to `MaterialTemplate.ush`, `HLSLMaterialTranslator`, BasePass shaders, or global shader permutations.
 
 ---
 
-## Features
-
-- **Zero Engine Source Modifications:** Pure plugin (`NTC` Runtime + `NTCEditor` Editor), verified standalone with `RunUAT BuildPlugin` on UE 5.8 (Editor + Game Development + Game Shipping).
-- **Preflight & Breakeven Gate (`Analyze Folder for NTC`):**
-  - Deduplicates textures across materials, measures non-VT pixel area ratio, estimates post-Oodle BCn size vs `.ntc` size, and subtracts `libntc.dll` (6.67 MB).
-  - Anti-inflation guards automatically skip single/dual-channel BC4 sets (`MinChannelsPerSet = 3`), small textures (`MinTextureDimension = 512`), and any set whose estimated `.ntc` ≥ packaged BCn.
-  - Rejects materials exceeding LibNTC's 16-channel limit cleanly instead of silently dropping slots.
-  - All thresholds are configurable under **Project Settings → Plugins → NTC**.
-- **Non-Destructive Material Workflow:** Keeps your existing `UMaterial` / Material Instances untouched; generates stripped `MI_*_NTC` parents that preserve all scalar, vector, static-switch, and auxiliary non-NTC texture overrides while severing hard Cook references to compressed source maps.
-- **Broad Material Compatibility:** Supports standard PBR (`BaseColor`, `Normal`, `Roughness`, `Metallic`, `AO`, `Emissive`), packed `ORM`/`ARM`/`MRAO` (`LinearRGB`/`LinearRGBA`), arbitrary custom parameter names (inferred from compression/sRGB), and Layered Material / Material Function parameters (`SetTextureParameterValueByInfo`).
-- **Safe Cook Stripping with Shared-Texture Protection:** `bStripSourceTexturesWhenCooking` (off by default) marks only referenced NTC source textures as `NeverCook`, and automatically **protects** any source texture still referenced by non-NTC materials, UI widgets, decals, or master material defaults.
-- **High-Performance DX12 Decode + Editor CUDA Compression:** Independent D3D12 device prefers `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` via `IDXGIFactory6`; delay-loaded `libntc.dll` fails cleanly if absent without crashing the editor.
-
----
-
-## Requirements
-
-| Component | Requirement |
-| :--- | :--- |
-| **Unreal Engine** | **UE 5.8** (Launcher binary or source build), Windows x86_64 (`Win64`) |
-| **NVIDIA RTX NTC SDK** | **`v0.10.1-beta`** (`RTXNTC_windows_x64_v0.10.1b.zip` + headers from `RTXNTC-Library@a8dca62`); must be downloaded separately under NVIDIA's license |
-| **Hardware (Editor Training)** | NVIDIA GPU with CUDA support (`libntc.dll` v0.10.1-beta statically bundles CUDA runtime; no separate `cudart64_12.dll` needed) |
-| **Hardware (Runtime Decode)** | Direct3D 12 GPU (validated on NVIDIA Windows 11 x64; standard DX12 Compute path with Cooperative Vectors disabled for public driver compatibility) |
-| **Build Tools** | Visual Studio 2022/2026 C++ x64 toolset (`dumpbin.exe` & `lib.exe` for import library generation) |
-
----
-
-## 5-Minute Quick Start
-
-### 1. Install the Plugin
-Copy `Plugins/NTC` (or extract the GitHub Release archive) into your project's `Plugins/NTC/` folder.
-
-### 2. Assemble NVIDIA LibNTC SDK (One Command)
-Because the **NVIDIA RTX SDKs License** prohibits redistributing SDK headers or binaries in this repo, download them from [NVIDIA-RTX/RTXNTC](https://github.com/NVIDIA-RTX/RTXNTC) (`v0.10.1-beta` release ZIP + `RTXNTC-Library` submodule headers at commit `a8dca62`), then run:
-
-```powershell
-.\Scripts\SetupLibNTC.ps1 `
-    -SdkZipOrDir "D:\Downloads\RTXNTC_windows_x64_v0.10.1b.zip" `
-    -HeadersDir  "D:\Src\RTXNTC-Library"
-```
-
-The script copies `libntc.dll` and headers, generates `libntc.lib` from DLL exports, and touches `NTC.Build.cs` so UBT automatically switches to `NTC_WITH_LIBNTC=1`. Without the SDK, the plugin still compiles and loads cleanly (`NTC_WITH_LIBNTC=0`) and returns clear errors on compress/decode calls.
-
-### 3. Run Preflight Analysis
-In the Content Browser, right-click a material folder under `/Game/` → **NTC → Analyze Folder for NTC (Preflight)**.
-Check the report:
-- `RECOMMENDED` / `MARGINAL`: non-VT ratio and net savings pass the breakeven gate.
-- `BLOCKED`: VT dominates, or net savings don't justify runtime overhead — keep standard UE textures/VT for this folder.
-
-### 4. Create Bindings, Train, and Hook Up Your Level
-1. Right-click the folder → **NTC → Create NTC Bindings for Folder** (deduplicates identical texture combinations, generates `TS_*` / `NB_*` / stripped `MI_*_NTC` under `<Folder>/NTC/`, and queues background CUDA compression).
-2. Save the generated assets once training completes.
-3. Attach bindings to your level / static meshes via Python or Editor Utility Blueprint:
-   ```python
-   import unreal
-   world = unreal.EditorLevelLibrary.get_editor_world()
-   unreal.NTCEditorLibrary.bind_level_actors(world, "/Game/YourFolder/NTC")
-   unreal.NTCEditorLibrary.replace_static_mesh_materials_with_ntc("/Game/YourFolder", "/Game/YourFolder/NTC")
-   ```
-4. (Optional) Call `UNTCSubsystem::WarmupDevice` on your loading screen to initialize the DX12 decode device ahead of gameplay.
-
-### 5. Enable Cook Stripping & Package
-Open **Project Settings → Plugins → NTC**, enable **Strip Source Textures When Cooking**, and package for `Win64`. Check `LogNTC` in the Cook log to verify stripped textures (`Phase=Cook NeverCook`) and any protected shared textures (`kept shared source texture`).
-
----
-
-## Project Settings (`Project Settings → Plugins → NTC`)
-
-| Setting | Default | Purpose |
-| :--- | :---: | :--- |
-| `bStripSourceTexturesWhenCooking` | `false` | Marks unshared NTC source textures as `NeverCook` during packaging |
-| `bEnablePreflightGate` | `true` | Blocks `BindFolder` if preflight verdict is `Blocked` |
-| `MinNonVTPixelRatio` | `0.50` | Minimum non-VT texture pixel area ratio (0.0–1.0) |
-| `MinNetSavingsMB` | `20.0` | Minimum estimated net savings (MB) after `libntc.dll` overhead |
-| `RuntimeOverheadMB` | `6.67` | Fixed packaged footprint of `libntc.dll` |
-| `MinChannelsPerSet` | `3` | Skips 1–2 channel BC4 sets that typically inflate at 5 bpp |
-| `MinTextureDimension` | `512` | Skips small textures (`max(W, H) < 512`) |
-| `DefaultBitsPerPixel` | `5.0` | Target bpp for estimation and newly created `UNTCTextureSet` assets |
-| `EstimatedBcnPackagedRatio` | `0.66` | Empirical post-pak compression ratio for BCn mip chains |
-
----
-
-## Known Limitations & Trade-Offs
-
-- **Not for Virtual Textures:** On-Load decodes transient `NeverStream = true` `UTexture2D` assets and cannot feed UE's VT physical pool.
-- **No VRAM Savings (Temporary Decode Spike):** Decoded textures reside in VRAM as standard BCn mip chains; because decode runs on an independent D3D12 device with CPU readback, expect a transient VRAM/RAM spike during decode.
-- **First-Decode Cold-Start Stall (~3 s):** First decode triggers LibNTC Compute PSO compilation on the game thread. Best suited for loading-screen transitions or scenes with concentrated non-VT textures where build size is the primary bottleneck.
-- **16-Channel Limit per Set:** Enforced by LibNTC (`NTC_MAX_CHANNELS = 16`); materials exceeding 16 non-VT channels are cleanly skipped and reported.
-- **Win64 Only:** Linux, macOS, mobile, and consoles are not supported in v0.2.0.
-
----
-
-## Repository Layout
+## Plan A Architecture & Data Flow
 
 ```text
-/
-├─ Plugins/NTC/          Standalone UE 5.8 plugin (NTC Runtime + NTCEditor + ThirdParty/LibNTC placeholder)
-├─ Host/                 Minimal UE 5.8 comparison project (L_Compare_NTC vs L_Compare_Standard + telemetry HUD)
-├─ Scripts/
-│  ├─ SetupLibNTC.ps1    One-command NVIDIA LibNTC SDK assembler (DLL + headers + import .lib)
-│  └─ PackPluginRelease.ps1  Builds a clean, license-compliant plugin-only ZIP for GitHub Releases
-├─ docs/                 Technical spec, build logs, and 2×2 VT benchmark report (Chinese)
-├─ reference/            Archived engine-agnostic core from the legacy Godot 0.1.1 implementation (reference only)
-├─ LICENSE               MIT License (repository code & docs)
-├─ NOTICE.md             Third-party notices (NVIDIA RTX SDKs License, Unreal Engine EULA)
-└─ LICENSES/             Full third-party license text
+[Offline / Editor]
+  Source PBR VT Sets ──► CUDA Training (LibNTC) ──► UNTCTextureSet (.ntc BulkData)
+                                                      + lightweight UNTCVirtualTextureLayer proxies
+
+[Runtime — Steady-State Frame (Zero NTC Shader Cost)]
+  Standard Material VT TextureSample ──► UE Native VT Page Table & Physical Pool (BC7 / BC5 / BC4)
+                                              │ (on VT Page Miss)
+                                              ▼
+  FVirtualTextureSystem Feedback ──► FNTCVirtualTextureProducer (1 shared producer per UNTCTextureSet)
+    ├─ 1. RequestPageData(): Check neuralMip & neuralMip+1 residency; async CPU GDeflate if missing
+    ├─ 2. ProducePageData(): Queue (vLevel, vAddress, LayerMask, TargetLayers[])
+    └─ 3. FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder&)
+            ├─ Coalesce same-frame (vLevel, vAddress) requests across per-layer PhysicalGroups
+            ├─ Pass 1 (RDG Compute): FNTCPageDecompressCS (DP4a INT8 MLP, 1× per tile → up to 8 layers)
+            └─ Pass 2 (RDG Compute): UE FCopyCompressCS + GRHISupportsUAVFormatAliasing → BC7/BC5/BC4 Pool
 ```
 
----
-
-## Documentation
-
-- [Plugin Internals & Module Guide](Plugins/NTC/README.md)
-- [2×2 Virtual Texture Benchmark & Engineering Conclusions (ZH)](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)
-- [On-Load Design Decisions & Scope (ZH)](docs/On-Load/NTC-UE-OnLoad.md)
-- [Build, Cook, Shipping & Robustness Test Log (ZH)](docs/On-Load/NTC-UE-OnLoad-Build.md)
-- [Overall Technical Spec v0.3 (ZH)](docs/NTC-UE-Spec.md)
-- [Virtual Texture Dual-Baseline Routes & Trade-Offs (ZH)](docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md)
-- [Plan A: Real-Time VT Page Producer Spec (ZH)](docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md)
-- [Plan B: Offline / Path Tracer Spec (ZH)](docs/On-Sample/NTC-UE-PlanB-Offline-Spec.md)
+### Key Engineering Highlights
+- **3.02 GB VRAM Peak Reduction via Physical Pool Redesign**: Putting all layers in `NumPhysicalGroups = 1` caused UE to allocate separate multi-layer physical pools for every format permutation across 126 texture sets (8,745 MB peak VRAM). Splitting into per-layer `PhysicalGroup`s converged the entire scene onto UE's 3 single-layer pools (BC7 / BC5 / BC4), while `FNTCVirtualTextureFinalizer::Finalize` coalesces same-frame `(vLevel, vAddress)` misses to preserve **1× MLP inference per tile**, cutting DXGI peak VRAM by **-3,024 MB** (8,745 → 5,718 MB).
+- **UE 5.8 Async RDG Setup Task Safety**: Resolved thread assertions and lock-order races caused by `FVirtualTextureSystem::BeginUpdate` invoking `RequestPageData` / `ProducePageData` on background worker threads via `AddCommandListSetupTask`.
+- **Non-Destructive Whole-Scene Tooling**: `UNTCEditorLibrary::ConvertFolderToPlanAVT` (with same-resolution bucketing, 16-channel / 8-slot auto-splitting, and cross-material deduplication) + `RestorePlanAVTMaterialsInFolder` for one-click lossless rollback, with zero edits to StaticMeshes, PackedLevelActors, Levels, or Master Materials.
 
 ---
 
-## License
+## Measured Benchmarks (Win64 Shipping, UE 5.8.4)
 
-- Repository C++ source, scripts, and documentation: **[MIT License](LICENSE)**, Copyright (c) 2026 cn2005.
-- **NVIDIA LibNTC & `.ntc` format:** Governed by the **[NVIDIA RTX SDKs License](LICENSES/NVIDIA-RTX-SDKs.txt)** — **NOT MIT**. You must obtain the SDK directly from NVIDIA and comply with its redistribution terms (you may not redistribute `libntc.dll` as a standalone SDK).
-- **Unreal Engine integration:** Subject to the Epic Games Unreal Engine EULA. See [NOTICE.md](NOTICE.md) for full details.
+### 1. Full Scene: `DerelictCorridor` (311 SVT, 215 `MI_*`, 718 VT Slots → 126 Shared `UNTCTextureSet`)
+
+Same-machine, same-config Win64 Shipping comparison (`Oodle Kraken Level 4`, `r.VT.TileSize=512`, NVIDIA GeForce RTX 5090 D):
+
+| Metric | `A_Std_VT` (Native 311 SVT) | `PlanA_VT` (126 NTC Sets) | Delta (`PlanA_VT` vs `A_Std_VT`) |
+| :--- | ---: | ---: | ---: |
+| **Uncompressed Cooked Content** | 2,433.68 MiB | **1,620.21 MiB** | **-813.47 MiB (-33.4%)** |
+| **Net Packaged Content (`.pak` + `libntc.dll`)** | 1,311.02 MiB | **1,126.38 MiB** | **-184.64 MiB (-14.1%)** |
+| **Map Load Time (`MapLoadMs`)** | 873.76 ms | **841.73 ms** | **-32.03 ms (-3.7%)** |
+| **First-Frame Total (`FirstFrameTotalMs`)** | 1,134.25 ms | **1,054.63 ms** | **-79.62 ms (-7.0%)** |
+| **Window Max Frame Time (`MaxFrameTimeMs`)** | 1,704.96 ms | **1,051.67 ms** | **-653.29 ms (-38.3%)** |
+| **DXGI VRAM (Base → Peak → Steady)** | 2,538 → 4,847 → **4,847 MB** | 2,550 → 5,718 → **5,363 MB** | Steady **+515 MB** (Latent 275.5 + Weights 1.1 MB) |
+| **Process RAM (Base → Peak → Steady)** | 1,731 → 2,206 → **2,198 MB** | 1,655 → 3,011 → **2,918 MB** | Steady **+720 MB** (`.ntc` resident 273.9 MB) |
+| **Active Shared Producers / Pages Produced** | 0 / 0 | **120 / 669** | Zero sync decode (`DecodeMs = 0.00`) |
+| **Page Miss → Ready (P50 / P95 / P99)** | — | **3.22 / 377.96 / 391.20 ms** | P50 3.22 ms; burst tail shaped by `MaxPagesPerFrame=32` |
+
+> *Context*: Both builds include 626.7 MiB uncompressed Nanite geometry and 416.2 MiB fixed engine/shader/OIDN base. ~234.4 MiB of uncompressed source VTs remain protected by `OnModifyCook` because they are still referenced as default parameters on master materials (`M_Walls`, etc.).
+
+### 2. Single-Asset RenderDoc Verification (2K 5-Channel PBR, `Tile=128+4`, RTX 5090 D)
+
+- **Page-Miss Frame (`r.VT.Flush`, `T+1`, 5 tiles)**:
+  - Exactly **1× `NTC.VT.PageDecompressMulti(Mask=0x1F)`** per tile (`0.0281 ms` warm avg) + **5× `NTC.VT.CompressBCn`** (`BC7 + BC5 + 3×BC4`, `0.0148 ms` total avg) = **`0.0452 ms/tile`**.
+  - **0× `CopyCompressedTile`** (100% `GRHISupportsUAVFormatAliasing` direct pool write), **0× CPU Readback**.
+- **Steady-State Frame**: BasePass binds native `VirtualTexture_PageTable` + `VirtualTexture_Physical` (`BC7` + `BC5` + `3×BC4`), **0× NTC Compute Dispatches**.
+
+Full specification, RenderDoc logs, and postmortems: [docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md](docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md) · [docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md](docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md).
+
+---
+
+## Known Engineering Limitations
+
+This project is an engineering showcase focused on validating the **Plan A architectural path** end-to-end. The following known implementation gaps are intentionally documented rather than hidden:
+
+1. **Logical-Only Latent LRU Eviction (VRAM Not Yet Reclaimed)**: `FNTCVTSharedProducerRegistry` allocates the full `Texture2DArray` mip chain upfront; LRU eviction currently marks mips non-resident in the state machine without shrinking/reclaiming underlying D3D12 allocations (e.g., via on-demand mip reallocation or Reserved/Tiled Resources).
+2. **Compressed `.ntc` Payloads Resident in Process RAM**: Each active producer retains its compressed `.ntc` payload in RAM (`+273.9 MB` across 120 sets) rather than streaming individual `neuralMip` ranges from disk via `FByteBulkData` / `IAsyncReadFileHandle`.
+3. **Hardware & Image Quality Benchmarks Pending**: Current measurements were captured on an RTX 5090 D; quantitative image quality metrics (PSNR/SSIM/normal angular error comparing NTC + `FCopyCompressCS` against native offline BC7) and 8 GB mid-range GPU (RTX 3060/4060) 512-tile profiling are not yet recorded.
+4. **Runtime Fallback Stub**: When `FNTCVTCapabilityPolicy` evaluates `FallbackToSourceSVT`, `UNTCVirtualTextureLayer::CreateResource()` currently logs a warning and returns `nullptr` rather than binding `FallbackSourceVT`'s resource.
+
+---
+
+## Quick Start (Plan A)
+
+### Requirements
+- **OS & RHI**: Windows x86_64 (Win64), D3D12, Shader Model 6.4+ (DP4a).
+- **Engine**: UE 5.8.4 source build from [`cn2005/UnrealEngine@5.8.4-ntc-plan-a`](https://github.com/cn2005/UnrealEngine/tree/5.8.4-ntc-plan-a) (or apply `P-A1` + `P-A2` patches manually to official `5.8.4-release`).
+- **SDK**: [NVIDIA RTX NTC `v0.10.1-beta`](https://github.com/NVIDIA-RTX/RTXNTC) (CUDA-capable NVIDIA GPU required for offline compression in Editor).
+
+### Setup Steps
+1. **Build the patched UE 5.8.4 fork** (branch `5.8.4-ntc-plan-a`).
+2. **Clone this repository** and place `Plugins/NTC` into your project's `Plugins/` directory (or open `Host/NTC.uproject`).
+3. **Assemble LibNTC binaries/headers** (not redistributed per NVIDIA license):
+   ```powershell
+   .\Scripts\SetupLibNTC.ps1 -NtcZipPath "<path-to-LibNTC-v0.10.1-beta.zip>" -HeadersDir "<path-to-RTXNTC-Library/include>"
+   ```
+4. **Convert a folder of VT Material Instances in Editor**:
+   - Call `UNTCEditorLibrary::ConvertFolderToPlanAVT` (or right-click an existing `UNTCTextureSet` to generate `UNTCVirtualTextureLayer` assets).
+   - Inspect runtime stats via console commands: `NTC.VT.DumpStats`, `NTC.VT.ResetStats`, and CVars `r.NTC.VT.Enable`, `r.NTC.VT.MaxPagesPerFrame`, `r.NTC.VT.LatentCacheMB`, `r.NTC.VT.UseBlockCompression`.
+   - Roll back losslessly at any time via `UNTCEditorLibrary::RestorePlanAVTMaterialsInFolder`.
+
+---
+
+## Secondary Mode: On-Load (Zero Engine Patch)
+
+For projects that **cannot modify UE engine source** and use primarily **non-Virtual Texture** PBR assets, this plugin retains the `v0.2.0` **On-Load** path (`NTC` + `NTCEditor` modules):
+- Decodes `.ntc` payloads on a dedicated DX12 device into transient `UTexture2D` BCn textures at load time (`-55.6%` net package size on a 124-set non-VT scene, with built-in preflight breakeven gating and shared-texture Cook protection).
+- **Not suitable for VT-dominated scenes** (causes load-time stalls and memory spikes; see [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)).
+- Full On-Load documentation: [docs/On-Load/NTC-UE-OnLoad.md](docs/On-Load/NTC-UE-OnLoad.md) · [docs/On-Load/NTC-UE-OnLoad-Build.md](docs/On-Load/NTC-UE-OnLoad-Build.md).
+
+---
+
+## License & Compliance
+
+- **Plugin C++ / HLSL & Documentation**: [MIT License](LICENSE).
+- **Engine Patches (`P-A1`, `P-A2`) & Private UE Fork**: Governed by the Epic Games Unreal Engine EULA; distributed strictly as reviewable patches or via Epic-linked private GitHub forks.
+- **NVIDIA LibNTC (`libntc.dll` & headers)**: Governed by the NVIDIA RTX SDKs License and excluded from this repository. See [NOTICE.md](NOTICE.md).

@@ -1,113 +1,131 @@
-# NTC for Unreal Engine（`UE-NTC`）
+# NTC for Unreal Engine 5.8（`UE-NTC`）
 
 [English](README.md) | **简体中文**
 
-面向 **Unreal Engine 5.8** 的 [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC)（`LibNTC v0.10.1-beta`）**On-Load 纯插件**，专为**非 Virtual Texture（非 VT）PBR 贴图集**设计，内置**盈亏平衡预检门控**与**共享贴图 Cook 保护**。
+面向 Unreal Engine 5.8 的**实时神经纹理压缩方案（方案 A — UE 5.8 Virtual Texture Page Producer）**：通过 **2 处极小引擎补丁（共 13 个文件）** 与模块化插件（`NTC` / `NTCVTProducer` / `NTCEditor`），将 [NVIDIA RTX Neural Texture Compression](https://github.com/NVIDIA-RTX/RTXNTC)（`LibNTC v0.10.1-beta`）原生接入 UE 5.8 Streaming Virtual Texture（SVT）管线。
 
-> **重要定位边界（使用前必读）**
-> - **只省包体，不省显存。** On-Load 在运行时将 `.ntc` 解码为标准 BCn `UTexture2D`（`BC4`/`BC7`），再通过标准 MID 参数赋给材质。
-> - **仅适用于非 VT 贴图占主导、且净省包体覆盖开销的场景。** 纯插件 On-Load 不支持 Virtual Texture Streaming；在 VT 主导的工程中仅转换少量非 VT 贴图容易出现包体膨胀与加载恶化。
-> - **内置预检门控（Preflight Gate）：** 批量绑定前自动审计目标文件夹，默认要求**非 VT 像素面积占比 ≥ 50%** 且 **扣除 `libntc.dll`（6.67 MB）后预计净省包体 ≥ 20 MB**，同时自动跳过单/双通道 BC4 与小分辨率贴图，避免出现负优化。
+> **定位与诚实边界（请先阅读）**
+> - **核心方案 — 方案 A（实时 VT Page Producer，`v0.3.0`）**：仅在 UE VT 发生缺页（Page Miss）时，在主 D3D12 设备 RDG 内执行有界页级 GPU MLP 推理，并经 GPU BCn 块压缩 + UAV Format Aliasing 直写 UE 原生 BC7/BC5/BC4 物理池。稳态帧 **零 BasePass MLP 开销**、**零全局着色器变体污染**，完整保留 **100% 原生硬件 VT 采样与各向异性过滤**。
+> - **不宣称比原生 SVT 更省显存**：方案 A 以有界的 Latent / Weights 显存与 `.ntc` 内存占用，换取磁盘包体缩减与原生 60 FPS 实时渲染体验。
+> - **次选方案 — On-Load（零改引擎纯插件）**：保留给**无法修改引擎源码且以非 VT 贴图为主**的项目，见 [次选模式：On-Load](#次选模式on-load零改引擎纯插件) 与 [docs/On-Load/](docs/On-Load/NTC-UE-OnLoad.md)。
 
 本仓库**不是** NVIDIA 或 Epic Games 官方产品。
 
 ---
 
-## 实测数据（Win64 Shipping，UE 5.8.4）
+## UE 5.8.4 源码 Fork（方案 A）
 
-### 1. 大型 PBR 场景（898 资产、124 套常规贴图集，Oodle Kraken Level 4）
+方案 A 在官方 `UnrealEngine 5.8.4-release` 基础上仅包含 2 个高度克制、可逐行审查的引擎提交（`P-A1` + `P-A2`，共 13 个文件）：
 
-| 方案 | 压缩 `.pak` | `libntc.dll` | 净内容总包体 | 相对标准 BCn 收益 |
-| :--- | ---: | ---: | ---: | :--- |
-| 标准 BCn | 714.95 MB | 0.00 MB | **714.95 MB** | 基线 |
-| NTC On-Load（124 套） | 311.09 MB | 6.67 MB | **317.75 MB** | **-397.20 MB（-55.6%）** |
-
-### 2. 单套 2K 5 通道 PBR 材质（5.0 bpp）
-
-| 指标 | Standard BCn（含 Mip 链） | NTC On-Load（剥离源贴图） | 对比 |
-| :--- | ---: | ---: | :--- |
-| Cooked 原始资产 | 16.03 MB | 2.71 MB | **-83.1%**（5.92×） |
-| 打包二次压缩（Deflate Optimal） | 10.64 MB | 2.68 MB | **-74.8%**（3.97×） |
-| 运行库固定开销 | 0.00 MB | 6.67 MB（`libntc.dll`） | 单包固定成本 |
-| 热启动解码（后续 2K 套） | — | 25–38 ms 解码 / 1–2 ms 上传 | 按 `UNTCTextureSet` 缓存 |
-| 首次冷启动解码 | — | 2,990.07 ms 解码 / 2.81 ms 上传 | 含独立 D3D12 设备与首次 PSO 编译 |
-
-### 3. Virtual Texture 与运行时限制
-
-- **不支持 Virtual Texture**：On-Load 解码产出 `NeverStream = true` 的常规 `UTexture2D`，无法接入 UE VT 物理页池。在 VT 主导场景中仅转换少量残留非 VT 贴图，可能因 `libntc.dll`（6.67 MB）固定开销与单通道 BC4 膨胀产生包体负优化及首次 PSO 编译延迟；内置预检门控会默认拦截此类目录。
-- **运行时权衡**：在 124 套场景测试中，出生点同步解码 40 套（135 张贴图）使预暖后首帧加载耗时由 0.90 s 增至 5.54 s，独立设备解码期间存在瞬时内存与显存峰值（RAM Δ +1,922 MB、VRAM Δ +1,813 MB，含 +778.6 MB 双设备瞬时毛刺）。
-
-完整对照方法与原始数据见 [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)。
+- **私有 UE 5.8.4 Fork 分支**：[`cn2005/UnrealEngine@5.8.4-ntc-plan-a`](https://github.com/cn2005/UnrealEngine/tree/5.8.4-ntc-plan-a)
+  - **Epic Games EULA 访问说明**：按 Unreal Engine EULA 规定，`EpicGames/UnrealEngine` 的所有 GitHub Fork 均为私有仓库，仅对已绑定 Epic Games 账号的 GitHub 用户可见。若未绑定（点击上方链接显示 404），可直接在当前公开仓库审阅完全一致的源码 diff：
+    - [`docs/On-Sample/patches/P-A1-PF_B4G4R4A4.patch`](docs/On-Sample/patches/P-A1-PF_B4G4R4A4.patch) — 注册 `PF_B4G4R4A4` 并映射至 `DXGI_FORMAT_B4G4R4A4_UNORM`（7 个文件），保留 1× Latent 显存与硬件双线性过滤。
+    - [`docs/On-Sample/patches/P-A2-GetProducerLayerIndex.patch`](docs/On-Sample/patches/P-A2-GetProducerLayerIndex.patch) — 透传共享 Producer 的 `GetProducerLayerIndex()`、修正 `FAllocatedVirtualTexture` 物理层索引、放行 `FVirtualTextureSystem` 子集物理组缺页并导出 `FCopyCompressCS`（6 个文件）。
+  - **零侵入保证**：不修改 `MaterialTemplate.ush`、`HLSLMaterialTranslator`、BasePass 着色器或全局 Shader 变体数。
 
 ---
 
-## 核心能力
+## 方案 A 总体架构与数据流
 
-- **零引擎源码改动**：纯插件（`NTC` Runtime + `NTCEditor` Editor），已通过 `RunUAT BuildPlugin` 在 UE 5.8 Win64（Editor + Game Development + Game Shipping）独立构建验证。
-- **内置预检分析与双门槛门控（`Analyze Folder for NTC (Preflight)`）**：
-  - 跨材质贴图去重，统计非 VT 像素面积占比、估算打包后 BCn 体积与 `.ntc` 体积，扣除 6.67 MB 运行库开销；
-  - 反膨胀护栏自动跳过少于 3 通道的 BC4 贴图集、小于 512px 的小图以及单套 `.ntc ≥ BCn` 的集合；
-  - 超出 LibNTC 16 通道硬上限的材质整套跳过并报告，不静默丢槽；
-  - 所有阈值可在 **Project Settings → Plugins → NTC** 中调整。
-- **非破坏式材质接入**：不修改原材质/材质实例；为 MIC 自动生成剥离版 `MI_*_NTC`，完整保留标量、向量、静态开关与未接管辅助贴图，同时断开对源贴图的 Cook 硬引用。
-- **通用材质兼容**：支持标准 PBR、压缩通道 ORM/ARM/MRAO、任意自定义参数名自动语义推断，以及多层材质 / Material Function 参数（`SetTextureParameterValueByInfo`）。
-- **Cook 源贴图剥离 + 共享贴图保护**：开启 `bStripSourceTexturesWhenCooking` 后，仅对已被 NTC 引用且**不再被其他非 NTC 资产（未转换材质/UI/Decal/主材质默认节点）引用**的源贴图标 `NeverCook`，防止误删共享贴图导致 Cook 报错。
-- **高性能 DX12 选卡与延迟加载**：独立 D3D12 设备通过 `IDXGIFactory6` 优先选择 `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` 独显；`libntc.dll` 延迟加载，缺 SDK 时给出清晰日志不崩编辑器。
+```text
+[离线 / 编辑期]
+  源 PBR VT 贴图组 ──► CUDA 训练 (LibNTC) ──► UNTCTextureSet (.ntc BulkData)
+                                                + 轻量级 UNTCVirtualTextureLayer 代理资产
 
----
-
-## 环境要求
-
-| 项 | 要求 |
-| :--- | :--- |
-| **Unreal Engine** | **UE 5.8**（Launcher 预编译版或源码构建），Windows x86_64（`Win64`） |
-| **NVIDIA RTX NTC SDK** | **`v0.10.1-beta`**（`RTXNTC_windows_x64_v0.10.1b.zip` + `RTXNTC-Library@a8dca62` 头文件），需按 NVIDIA 许可自行下载 |
-| **编辑器压缩硬件** | 支持 CUDA 的 NVIDIA GPU（`v0.10.1-beta` 的 `libntc.dll` 已内置 CUDA Runtime，无需单独带 `cudart64_12.dll`） |
-| **运行时解码硬件** | Direct3D 12 GPU（已实测 Windows 11 x64 + NVIDIA；使用标准 DX12 Compute 路径，已关闭 Cooperative Vector 以兼容公开驱动） |
-| **编译工具** | Visual Studio 2022/2026 C++ x64 工具链（含 `dumpbin.exe` 与 `lib.exe`） |
-
----
-
-## 5 分钟快速上手
-
-### 1. 安装插件
-将 `Plugins/NTC`（或 GitHub Release 发布的源码包）复制到你项目的 `Plugins/NTC/` 目录下。
-
-### 2. 一键组装 NVIDIA LibNTC SDK
-受 **NVIDIA RTX SDKs License** 限制，本仓库不携带 SDK 头文件与二进制。请先从 [NVIDIA-RTX/RTXNTC](https://github.com/NVIDIA-RTX/RTXNTC) 下载 `v0.10.1-beta` 发行包与 `RTXNTC-Library`（commit `a8dca62`）头文件，再执行：
-
-```powershell
-.\Scripts\SetupLibNTC.ps1 `
-    -SdkZipOrDir "D:\Downloads\RTXNTC_windows_x64_v0.10.1b.zip" `
-    -HeadersDir  "D:\Src\RTXNTC-Library"
+[运行时 — 稳态帧（零 NTC 着色器开销）]
+  标准材质 VT TextureSample ──► UE 原生 VT Page Table & 物理池 (BC7 / BC5 / BC4)
+                                      │ (仅 VT Page Miss 时触发)
+                                      ▼
+  FVirtualTextureSystem Feedback ──► FNTCVirtualTextureProducer（每套 UNTCTextureSet 共享 1 个）
+    ├─ 1. RequestPageData()：检查 neuralMip 与 neuralMip+1 驻留状态；缺失则投递后台 CPU GDeflate 解压
+    ├─ 2. ProducePageData()：入队 (vLevel, vAddress, LayerMask, TargetLayers[])
+    └─ 3. FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder&)
+            ├─ 按 (vLevel, vAddress) 合并同帧跨物理组缺页请求，保持单页 1 次 MLP
+            ├─ Pass 1 (RDG Compute)：FNTCPageDecompressCS（DP4a INT8 MLP，一次输出最多 8 个 PBR 图层）
+            └─ Pass 2 (RDG Compute)：复用 UE FCopyCompressCS + GRHISupportsUAVFormatAliasing 直写 BC7/BC5/BC4 物理池
 ```
 
-脚本会自动拷贝 `libntc.dll` 与头文件、从 DLL 导出表生成 `libntc.lib`，并刷新 `NTC.Build.cs` 时间戳使 UBT 自动切换为 `NTC_WITH_LIBNTC=1`。未配置 SDK 时插件仍可正常编译加载（`NTC_WITH_LIBNTC=0`），调用压缩/解码会干净返回错误。
-
-### 3. 运行只读预检
-在 Content Browser 对 `/Game/` 下的材质目录右键 → **NTC → Analyze Folder for NTC (Preflight)**：
-- `RECOMMENDED` / `MARGINAL`：非 VT 占比与预计净省包体均达标，可以继续；
-- `BLOCKED`：VT 占比过高或净省包体不足，建议该目录保持原生 UE 贴图 / VT。
-
-### 4. 建立绑定、训练并挂载到关卡
-1. 对目录右键 → **NTC → Create NTC Bindings for Folder**（相同贴图组合自动去重共用一份 `UNTCTextureSet`，生成资产位于 `<Folder>/NTC/` 并自动排队后台 CUDA 训练）。
-2. 训练完成后保存资产。
-3. 通过 Python 或编辑器蓝图将绑定应用到关卡与 StaticMesh：
-   ```python
-   import unreal
-   world = unreal.EditorLevelLibrary.get_editor_world()
-   unreal.NTCEditorLibrary.bind_level_actors(world, "/Game/YourFolder/NTC")
-   unreal.NTCEditorLibrary.replace_static_mesh_materials_with_ntc("/Game/YourFolder", "/Game/YourFolder/NTC")
-   ```
-4. （可选）在 Loading 界面提前调用 `UNTCSubsystem::WarmupDevice` 预热 DX12 设备。
-
-### 5. 开启 Cook 剥离并打包
-打开 **Project Settings → Plugins → NTC**，勾选 **Strip Source Textures When Cooking**，执行 Win64 打包。在 Cook 日志中检索 `LogNTC` 即可核对已剥离贴图（`Phase=Cook NeverCook`）与被自动保护的共享贴图（`kept shared source texture`）。
+### 核心工程突破
+- **多格式物理池重构直降 3.02 GB VRAM 峰值**：初期采用 `NumPhysicalGroups = 1` 时，126 套贴图的多格式排列组合导致 UE 为每种签名各建多通道物理池，DXGI 显存飙至 8,745 MB。改为每层独立物理组汇聚到全引擎仅有的 **BC7 / BC5 / BC4** 三个单层池，并在 `FNTCVirtualTextureFinalizer::Finalize` 内按 `(vLevel, vAddress)` 合并同帧缺页，保住 **单页 1 次 MLP 推理** 的同时把峰值 VRAM 压回 5,718 MB（**-3,024 MB**）。
+- **UE 5.8 RDG 异步 Setup Task 并发修复**：排查并修复 `FVirtualTextureSystem::BeginUpdate` 通过 `AddCommandListSetupTask` 在后台工作线程调用 `RequestPageData` / `ProducePageData` 触发的渲染线程断言与锁顺序竞态。
+- **非破坏式全场景接入工具链**：`UNTCEditorLibrary::ConvertFolderToPlanAVT`（同分辨率分桶、16 通道/8 槽位自动拆分、跨材质去重）与 `RestorePlanAVTMaterialsInFolder`（一键无损回滚），全程零改动 StaticMesh、PackedLevelActor、关卡与主材质。
 
 ---
 
-## 许可
+## 实测数据（Win64 Shipping，UE 5.8.4）
 
-- 本仓库自带的 C++ 源码、脚本与文档：**[MIT License](LICENSE)**，Copyright (c) 2026 cn2005。
-- **LibNTC 与 `.ntc` 格式**：受 **[NVIDIA RTX SDKs License](LICENSES/NVIDIA-RTX-SDKs.txt)** 约束，**不受 MIT 覆盖**；严禁将 `libntc.dll` 作为独立 SDK 再分发。
-- **Unreal Engine 相关部分**：遵从 Epic Games Unreal Engine EULA，详见 [NOTICE.md](NOTICE.md)。
+### 1. 全场景同口径对拍：`DerelictCorridor`（311 张 SVT、215 `MI_*`、718 槽位 → 126 套共享 `UNTCTextureSet`）
+
+同机同配置 Win64 Shipping（`Oodle Kraken Level 4`、`r.VT.TileSize=512`、NVIDIA GeForce RTX 5090 D）：
+
+| 指标 | `A_Std_VT`（原生 311 SVT） | `PlanA_VT`（126 套 NTC VT） | `PlanA_VT` 相对 `A_Std_VT` |
+| :--- | ---: | ---: | ---: |
+| **未压缩 Cooked 内容** | 2,433.68 MiB | **1,620.21 MiB** | **-813.47 MiB (-33.4%)** |
+| **净内容体积（`.pak` + `libntc.dll`）** | 1,311.02 MiB | **1,126.38 MiB** | **-184.64 MiB (-14.1%)** |
+| **地图加载耗时 (`MapLoadMs`)** | 873.76 ms | **841.73 ms** | **-32.03 ms (-3.7%)** |
+| **首帧总耗时 (`FirstFrameTotalMs`)** | 1,134.25 ms | **1,054.63 ms** | **-79.62 ms (-7.0%)** |
+| **窗口最大单帧 (`MaxFrameTimeMs`)** | 1,704.96 ms | **1,051.67 ms** | **-653.29 ms (-38.3%)** |
+| **DXGI VRAM（基线 → 峰值 → 稳态）** | 2,538 → 4,847 → **4,847 MB** | 2,550 → 5,718 → **5,363 MB** | 稳态 **+515 MB**（Latent 275.5 + Weights 1.1 MB） |
+| **进程 RAM（基线 → 峰值 → 稳态）** | 1,731 → 2,206 → **2,198 MB** | 1,655 → 3,011 → **2,918 MB** | 稳态 **+720 MB**（`.ntc` 常驻 273.9 MB） |
+| **活跃共享 Producer / 产出页数** | 0 / 0 | **120 套 / 669 页** | 零同步解码（`DecodeMs = 0.00`） |
+| **Page Miss → Ready（P50 / P95 / P99）** | — | **3.22 / 377.96 / 391.20 ms** | P50 3.22 ms；突发长尾受 `MaxPagesPerFrame=32` 整形 |
+
+> **口径说明**：两套整包均包含 626.7 MiB 未压缩 Nanite 网格与 416.2 MiB 引擎/Shader/OIDN 固定底座；另有约 234.4 MiB 未压缩源 VT 因仍被主材质（如 `M_Walls`）默认参数节点引用，受 `OnModifyCook` 共享引用保护保留。
+
+### 2. 单资产 RenderDoc 验收（2K 5 通道 PBR，`Tile=128+4`，RTX 5090 D）
+
+- **缺页帧（`r.VT.Flush` 后 `T+1`，5 页）**：
+  - 每页仅 **1 次 `NTC.VT.PageDecompressMulti(Mask=0x1F)`**（热页均值 `0.0281 ms`）+ **5 次 `NTC.VT.CompressBCn`**（`BC7 + BC5 + 3×BC4`，合计 `0.0148 ms`）= **全均值 `0.0452 ms/tile`**；
+  - **0 次 `CopyCompressedTile`**（100% 走 `GRHISupportsUAVFormatAliasing` 直写物理池），**0 次 CPU Readback**。
+- **稳态帧**：BasePass 仅绑定原生 `VirtualTexture_PageTable` 与 `VirtualTexture_Physical`（`BC7` + `BC5` + `3×BC4`），**0 次 NTC Compute Dispatch**。
+
+完整技术规格、RenderDoc 抓帧记录与踩坑复盘见：[docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md](docs/On-Sample/NTC-UE-PlanA-Realtime-Spec.md) · [docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md](docs/On-Sample/NTC-UE-VT-Routes-And-Tradeoffs.md)。
+
+---
+
+## 已知工程局限（Known Engineering Limitations）
+
+本仓库定位为聚焦 **方案 A 架构路径端到端验证** 的工程作品集。以下属于已知实现缺陷（非架构路径缺陷），特此坦诚记录：
+
+1. **Latent LRU 当前为逻辑淘汰，尚未回收底层显存**：`FNTCVTSharedProducerRegistry` 初始化时分配了完整的 `Texture2DArray` Mip 链；LRU 淘汰仅在状态机中将 Mip 置为未驻留，尚未对底层 D3D12 显存做按需缩容或 Reserved/Tiled Resource 回收。
+2. **压缩态 `.ntc` 当前常驻进程 RAM**：活跃 Producer 在内存中持有整份 `.ntc` 压缩载荷（120 套合计 273.9 MB），尚未改为基于 `FByteBulkData` / `IAsyncReadFileHandle` 的按 `neuralMip` 偏移异步磁盘流送。
+3. **画质定量对拍与 8 GB 中端卡实测待补齐**：当前实测均采自 RTX 5090 D；双重有损压缩（NTC 重建 + `FCopyCompressCS` 二次实时 BCn）的 PSNR / SSIM / 法线角误差定量对比，以及 RTX 3060/4060 级别 8 GB 显存下 512 瓦片单页耗时尚未补测。
+4. **运行期降级路径尚未真正接管源 SVT**：当 `FNTCVTCapabilityPolicy` 判定 `FallbackToSourceSVT` 时，`UNTCVirtualTextureLayer::CreateResource()` 目前仅打 Warning 并返回 `nullptr`，尚未实际回退绑定 `FallbackSourceVT` 资源。
+
+---
+
+## 快速开始（方案 A）
+
+### 环境要求
+- **系统与 RHI**：Windows x86_64（Win64）、D3D12、Shader Model 6.4+（DP4a）。
+- **引擎**：基于 [`cn2005/UnrealEngine@5.8.4-ntc-plan-a`](https://github.com/cn2005/UnrealEngine/tree/5.8.4-ntc-plan-a) 编译的 UE 5.8.4（或将 `P-A1` / `P-A2` 补丁应用至官方 `5.8.4-release`）。
+- **SDK**：[NVIDIA RTX NTC `v0.10.1-beta`](https://github.com/NVIDIA-RTX/RTXNTC)（编辑期离线压缩需要支持 CUDA 的 NVIDIA 显卡）。
+
+### 接入步骤
+1. **编译带补丁的 UE 5.8.4 Fork**（`5.8.4-ntc-plan-a` 分支）。
+2. **克隆本仓库**，将 `Plugins/NTC` 放入你的工程 `Plugins/` 目录（或直接打开 `Host/NTC.uproject`）。
+3. **准备 LibNTC 二进制与头文件**（遵循 NVIDIA 许可，不随本仓库分发）：
+   ```powershell
+   .\Scripts\SetupLibNTC.ps1 -NtcZipPath "<LibNTC-v0.10.1-beta.zip 路径>" -HeadersDir "<RTXNTC-Library/include 路径>"
+   ```
+4. **在编辑器内批量接入 VT 材质**：
+   - 调用 `UNTCEditorLibrary::ConvertFolderToPlanAVT`（或对已有 `UNTCTextureSet` 右键生成 `UNTCVirtualTextureLayer` 代理资产）；
+   - 运行期可通过控制台命令 `NTC.VT.DumpStats` / `NTC.VT.ResetStats` 与 CVar（`r.NTC.VT.Enable`、`r.NTC.VT.MaxPagesPerFrame`、`r.NTC.VT.LatentCacheMB`、`r.NTC.VT.UseBlockCompression`）观测与调节；
+   - 随时可通过 `UNTCEditorLibrary::RestorePlanAVTMaterialsInFolder` 一键无损还原原始材质。
+
+---
+
+## 次选模式：On-Load（零改引擎纯插件）
+
+对于**无法修改 UE 引擎源码**且以**非 Virtual Texture（非 VT）** PBR 贴图为主的项目，插件仍保留 `v0.2.0` 的纯插件 **On-Load** 路径（`NTC` + `NTCEditor` 模块）：
+- 加载时在独立 DX12 设备解码 `.ntc` 为瞬态 `UTexture2D` BCn 贴图（124 套非 VT 场景净包体 `-55.6%`，内置非 VT 占比与盈亏平衡预检门控 + 共享贴图 Cook 保护）。
+- **不适用于 VT 主导场景**（会导致加载卡顿与瞬时显存/内存尖峰，详见 [docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md](docs/On-Load/NTC-UE-OnLoad-VT-Benchmark.md)）。
+- 完整文档：[docs/On-Load/NTC-UE-OnLoad.md](docs/On-Load/NTC-UE-OnLoad.md) · [docs/On-Load/NTC-UE-OnLoad-Build.md](docs/On-Load/NTC-UE-OnLoad-Build.md)。
+
+---
+
+## 许可证与合规声明
+
+- **插件 C++ / HLSL 代码与文档**：遵循 [MIT License](LICENSE)。
+- **引擎源码补丁（`P-A1`、`P-A2`）与私有 UE Fork**：严格遵循 Epic Games Unreal Engine EULA，仅以可审查 patch 或绑定 Epic 账号的私有 Fork 分发。
+- **NVIDIA LibNTC（`libntc.dll` 与头文件）**：遵循 NVIDIA RTX SDKs License，不随本仓库再分发，详见 [NOTICE.md](NOTICE.md)。
