@@ -105,6 +105,7 @@ void FNTCVTSharedProducerRegistry::ScheduleAsyncLatentMipLoad(
 	// 严格遵守 A-M6：仅在后台线程池执行 CPU GDeflate 解压，完成后切回渲染线程执行 RHI 上传。
 	Async(EAsyncExecution::ThreadPool, [WeakEntry, PayloadCopy, NeuralMip]()
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(NTCVT_AsyncDecompressLatentMip);
 		TArray<FNTCVTLatentSlice> Slices;
 		FString Error;
 		const bool bOk = NTCVTDecompressLatentMip(*PayloadCopy, NeuralMip, Slices, Error);

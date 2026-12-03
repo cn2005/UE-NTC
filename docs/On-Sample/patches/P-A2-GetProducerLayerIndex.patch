@@ -1,4 +1,18 @@
-﻿diff --git a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
+diff --git a/Engine/Source/Runtime/Engine/Classes/VT/CopyCompressShader.h b/Engine/Source/Runtime/Engine/Classes/VT/CopyCompressShader.h
+index 2c6e0eae1..37b92b47a 100644
+--- a/Engine/Source/Runtime/Engine/Classes/VT/CopyCompressShader.h
++++ b/Engine/Source/Runtime/Engine/Classes/VT/CopyCompressShader.h
+@@ -11,7 +11,8 @@
+ class FCopyCompressCS : public FGlobalShader
+ {
+ public:
+-	DECLARE_GLOBAL_SHADER(FCopyCompressCS);
++	// NTC Plan A (P-A2): 导出给 NTCVTProducer 模块复用 UE 内建 BC7/BC5/BC4 页级块压缩。
++	DECLARE_EXPORTED_GLOBAL_SHADER(FCopyCompressCS, ENGINE_API);
+ 	SHADER_USE_PARAMETER_STRUCT(FCopyCompressCS, FGlobalShader);
+ 
+ 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+diff --git a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
 index 30f86f192..8b5b3976a 100644
 --- a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
 +++ b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp

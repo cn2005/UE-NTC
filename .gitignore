@@ -9,7 +9,12 @@ Build/Receipts/
 .vs/
 .vscode/
 .idea/
+.agents/
 *.sln
+*.slnx
+.vsconfig
+Host/Config/DefaultEditor.ini
+Host/Config/DefaultEditorPerProjectUserSettings.ini
 *.suo
 *.user
 *.opensdf

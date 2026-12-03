@@ -7,10 +7,15 @@
 #include "NTCPageDecompressShader.h"
 #include "NTCVTPageMath.h"
 #include "NTCVTSharedProducerRegistry.h"
+#include "ProfilingDebugging/RealtimeGPUProfiler.h"
 #include "RHIStaticStates.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "VT/CopyCompressShader.h"
+
+DECLARE_GPU_STAT_NAMED(NTCVTPageProduce, TEXT("NTC.VT.PageProduce"));
+DECLARE_GPU_STAT_NAMED(NTCVTPageDecompress, TEXT("NTC.VT.PageDecompress"));
+DECLARE_GPU_STAT_NAMED(NTCVTCompressBCn, TEXT("NTC.VT.CompressBCn"));
 
 namespace
 {
@@ -54,6 +59,9 @@ void FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder& GraphBuilder)
 	{
 		return;
 	}
+
+	TRACE_CPUPROFILER_EVENT_SCOPE(FNTCVirtualTextureFinalizer_Finalize);
+	RDG_EVENT_SCOPE_STAT(GraphBuilder, NTCVTPageProduce, "NTC.VT.PageProduce");
 
 	FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(GMaxRHIFeatureLevel);
 	TShaderMapRef<FNTCPageDecompressCS> DecompressCS(GlobalShaderMap);
@@ -168,54 +176,57 @@ void FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder& GraphBuilder)
 		}
 
 		// Pass 1：单次 MLP 推理输出全部激活图层。
-		FNTCPageDecompressCS::FParameters* DecompressParams = GraphBuilder.AllocParameters<FNTCPageDecompressCS::FParameters>();
-		DecompressParams->LatentTexture = LatentSRV;
-		DecompressParams->LatentSampler = LatentSampler;
-		DecompressParams->WeightsBuffer = WeightsSRV;
-		DecompressParams->OutputLayer0 = OutputUAVs[0];
-		DecompressParams->OutputLayer1 = OutputUAVs[1];
-		DecompressParams->OutputLayer2 = OutputUAVs[2];
-		DecompressParams->OutputLayer3 = OutputUAVs[3];
-		DecompressParams->OutputLayer4 = OutputUAVs[4];
-		DecompressParams->OutputLayer5 = OutputUAVs[5];
-		DecompressParams->OutputLayer6 = OutputUAVs[6];
-		DecompressParams->OutputLayer7 = OutputUAVs[7];
-
-		for (int32 Mip = 0; Mip < kNTCVTMaxColorMips; ++Mip)
 		{
-			DecompressParams->ColorMips[Mip] = Constants.ColorMips[Mip];
+			RDG_EVENT_SCOPE_STAT(GraphBuilder, NTCVTPageDecompress, "NTC.VT.PageDecompress");
+			FNTCPageDecompressCS::FParameters* DecompressParams = GraphBuilder.AllocParameters<FNTCPageDecompressCS::FParameters>();
+			DecompressParams->LatentTexture = LatentSRV;
+			DecompressParams->LatentSampler = LatentSampler;
+			DecompressParams->WeightsBuffer = WeightsSRV;
+			DecompressParams->OutputLayer0 = OutputUAVs[0];
+			DecompressParams->OutputLayer1 = OutputUAVs[1];
+			DecompressParams->OutputLayer2 = OutputUAVs[2];
+			DecompressParams->OutputLayer3 = OutputUAVs[3];
+			DecompressParams->OutputLayer4 = OutputUAVs[4];
+			DecompressParams->OutputLayer5 = OutputUAVs[5];
+			DecompressParams->OutputLayer6 = OutputUAVs[6];
+			DecompressParams->OutputLayer7 = OutputUAVs[7];
+
+			for (int32 Mip = 0; Mip < kNTCVTMaxColorMips; ++Mip)
+			{
+				DecompressParams->ColorMips[Mip] = Constants.ColorMips[Mip];
+			}
+			DecompressParams->NetworkWeightOffsets = Constants.NetworkWeightOffsets;
+			DecompressParams->NetworkBiasOffsets = Constants.NetworkBiasOffsets;
+			DecompressParams->NetworkScaleOffsets = Constants.NetworkScaleOffsets;
+			DecompressParams->ImageWidth = Constants.ImageWidth;
+			DecompressParams->ImageHeight = Constants.ImageHeight;
+			DecompressParams->ImageMips = Constants.ImageMips;
+			DecompressParams->ValidChannelMask = Constants.ValidChannelMask;
+			DecompressParams->ChannelColorSpaces = Constants.ChannelColorSpaces;
+
+			DecompressParams->PageOrigin = FIntPoint(SrcRect.Left, SrcRect.Top);
+			DecompressParams->PageSize = FIntPoint(SrcRect.Width, SrcRect.Height);
+			DecompressParams->TileSize = CoordInput.TileSize;
+			DecompressParams->MipLevel = static_cast<int32>(Tile.VLevel);
+			DecompressParams->WrapBorder = bWrapBorder ? 1 : 0;
+
+			for (int32 LayerIdx = 0; LayerIdx < FNTCVTLayerLayout::MaxLayersPerProducer; ++LayerIdx)
+			{
+				DecompressParams->LayerChannelDesc[LayerIdx] = LayerChannelDescs[LayerIdx];
+				DecompressParams->LayerDestOrigin[LayerIdx] = LayerDestOrigins[LayerIdx];
+			}
+
+			const FIntVector DecompressGroups = FComputeShaderUtils::GetGroupCount(
+				FIntPoint(SrcRect.Width, SrcRect.Height),
+				FNTCPageDecompressCS::ThreadGroupSize);
+
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("NTC.VT.PageDecompressMulti(Mip=%d,Mask=0x%02X)", Tile.VLevel, ActiveMask),
+				DecompressCS,
+				DecompressParams,
+				DecompressGroups);
 		}
-		DecompressParams->NetworkWeightOffsets = Constants.NetworkWeightOffsets;
-		DecompressParams->NetworkBiasOffsets = Constants.NetworkBiasOffsets;
-		DecompressParams->NetworkScaleOffsets = Constants.NetworkScaleOffsets;
-		DecompressParams->ImageWidth = Constants.ImageWidth;
-		DecompressParams->ImageHeight = Constants.ImageHeight;
-		DecompressParams->ImageMips = Constants.ImageMips;
-		DecompressParams->ValidChannelMask = Constants.ValidChannelMask;
-		DecompressParams->ChannelColorSpaces = Constants.ChannelColorSpaces;
-
-		DecompressParams->PageOrigin = FIntPoint(SrcRect.Left, SrcRect.Top);
-		DecompressParams->PageSize = FIntPoint(SrcRect.Width, SrcRect.Height);
-		DecompressParams->TileSize = CoordInput.TileSize;
-		DecompressParams->MipLevel = static_cast<int32>(Tile.VLevel);
-		DecompressParams->WrapBorder = bWrapBorder ? 1 : 0;
-
-		for (int32 LayerIdx = 0; LayerIdx < FNTCVTLayerLayout::MaxLayersPerProducer; ++LayerIdx)
-		{
-			DecompressParams->LayerChannelDesc[LayerIdx] = LayerChannelDescs[LayerIdx];
-			DecompressParams->LayerDestOrigin[LayerIdx] = LayerDestOrigins[LayerIdx];
-		}
-
-		const FIntVector DecompressGroups = FComputeShaderUtils::GetGroupCount(
-			FIntPoint(SrcRect.Width, SrcRect.Height),
-			FNTCPageDecompressCS::ThreadGroupSize);
-
-		FComputeShaderUtils::AddPass(
-			GraphBuilder,
-			RDG_EVENT_NAME("NTC.VT.PageDecompressMulti(Mip=%d,Mask=0x%02X)", Tile.VLevel, ActiveMask),
-			DecompressCS,
-			DecompressParams,
-			DecompressGroups);
 
 		PagesProducedCounter.IncrementExchange();
 		FNTCVTSharedProducerRegistry::Get().RecordPageReady(ProducerId, Tile.VLevel, Tile.VAddress);
@@ -226,6 +237,7 @@ void FNTCVirtualTextureFinalizer::Finalize(FRDGBuilder& GraphBuilder)
 		}
 
 		// Pass 2：对启用 BCn 的激活图层，复用 UE 5.8 内建 FCopyCompressCS 编码写入物理池。
+		RDG_EVENT_SCOPE_STAT(GraphBuilder, NTCVTCompressBCn, "NTC.VT.CompressBCn");
 		const FIntPoint BlockExtent(SrcRect.Width / 4, SrcRect.Height / 4);
 		const FIntVector CompressGroups = FComputeShaderUtils::GetGroupCount(BlockExtent, FCopyCompressCS::GroupSize);
 

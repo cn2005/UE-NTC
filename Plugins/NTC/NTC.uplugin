@@ -1,9 +1,9 @@
 {
 	"FileVersion": 3,
-	"Version": 1,
-	"VersionName": "0.2.0",
+	"Version": 2,
+	"VersionName": "0.3.0",
 	"FriendlyName": "NTC (Neural Texture Compression)",
-	"Description": "NVIDIA RTX Neural Texture Compression (On-Load) plugin for non-Virtual Texture assets. Decodes .ntc payloads to BCn textures on load to reduce packaged build size (does not reduce VRAM), with built-in non-VT ratio and net-savings preflight gating.",
+	"Description": "NVIDIA RTX Neural Texture Compression for Unreal Engine 5.8. Primary: Plan A real-time Virtual Texture Page Producer (on-miss RDG MLP inference + GPU BCn block compression into UE VT physical pools, requires P-A1/P-A2 engine patches). Secondary: zero-engine-patch On-Load mode for non-VT PBR assets.",
 	"Category": "Rendering",
 	"CreatedBy": "cn2005",
 	"CreatedByURL": "https://github.com/cn2005",
